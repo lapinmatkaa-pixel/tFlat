@@ -4,7 +4,7 @@
  * Kullanıcı verisi (IndexedDB) burada değil, cihazda kalıcı olarak saklanır.
  */
 
-const VERSION = 'tflat-v1';
+const VERSION = 'tflat-v2';
 const APP_SHELL = [
   './',
   './index.html',

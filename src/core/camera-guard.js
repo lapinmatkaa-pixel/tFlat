@@ -23,24 +23,24 @@ export const QUALITY_HINTS = {
 /** Mod bazlı eşikler. Görüntü analizi 128 px genişliğinde yapılır. */
 export const MODE_CONFIG = {
   book: {
-    intervalMs: 140,
+    intervalMs: 110,
     minBrightness: 34, // ortalama parlaklık (0-255) bunun altındaysa "karanlık"
     blurThreshold: 9, // Laplacian varyansı bunun altındaysa "bulanık"
     minPaperRatio: 0.14, // karedeki parlak sayfa oranı alt sınırı
     maxPaperRatio: 0.94, // üstündeyse sayfa tüm kareyi kaplıyordur
-    stableFrames: 3, // otomatik çekim için üst üste kararlı kare sayısı
-    cornerJitter: 0.04, // normalize köşe oynaması üst sınırı
-    cooldownMs: 1900,
+    stableFrames: 2, // otomatik çekim için üst üste kararlı kare sayısı
+    cornerJitter: 0.055, // normalize köşe oynaması üst sınırı
+    cooldownMs: 1000,
   },
   document: {
-    intervalMs: 140,
+    intervalMs: 110,
     minBrightness: 38,
     blurThreshold: 13,
     minPaperRatio: 0.18,
     maxPaperRatio: 0.94,
     stableFrames: 2,
-    cornerJitter: 0.032,
-    cooldownMs: 1600,
+    cornerJitter: 0.045,
+    cooldownMs: 900,
   },
 };
 
@@ -300,7 +300,8 @@ export class CameraGuard {
     this.lastQuality = null;
     this.lastSignature = null;
     this.lastCaptureSignature = null;
-    this.samePageThreshold = 2.2; // aynı sayfa sayılan imza farkı üst sınırı
+    this._captureSignatureSet = false;
+    this.samePageThreshold = 3.4; // aynı sayfa sayılan imza farkı üst sınırı
     this._timer = null;
     this._generation = 0;
   }
@@ -368,6 +369,7 @@ export class CameraGuard {
     if (next !== this.mode) {
       // mod değişince sayfa yeniden taranmak istenebilir
       this.lastCaptureSignature = null;
+      this._captureSignatureSet = false;
     }
     this.mode = next;
     this.quad = null;
@@ -387,7 +389,10 @@ export class CameraGuard {
 
   /** Başarılı bir çekimden sonra aynı sayfanın tekrar tekrar çekilmesini engeller. */
   markCaptured() {
-    if (this.lastSignature) this.lastCaptureSignature = this.lastSignature;
+    // Otomatik tetikteki imza zaten kaydedildi; işleme sırasında kare değiştiyse
+    // onunla ezmeyelim (aksi halde aynı sayfa yeniden çekilebilir).
+    if (!this._captureSignatureSet && this.lastSignature) this.lastCaptureSignature = this.lastSignature;
+    this._captureSignatureSet = false;
     this.lastCaptureAt = performance.now();
     this.stableFrames = 0;
   }
@@ -545,6 +550,7 @@ export class CameraGuard {
     ) {
       this.lastCaptureAt = now;
       this.lastCaptureSignature = signature || null;
+      this._captureSignatureSet = Boolean(signature);
       this.stableFrames = 0;
       const corners = this.quad.map((point) => ({ ...point }));
       this.onAutoCapture(corners);
