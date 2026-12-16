@@ -131,6 +131,9 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
     pages: [],
     pageOcr: null,
     query: '',
+    compileBooks: [],
+    compilePages: [],
+    compileSelection: new Set(),
     speaking: false,
     busy: false,
     renderToken: 0,
@@ -382,6 +385,9 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
     state.pages = [];
     state.pageOcr = null;
     state.query = '';
+    state.compileSelection = new Set();
+    state.compilePages = [];
+    state.compileBooks = [];
     els.search.value = '';
     state.searchTimer = null;
     if (!silent) renderLibrary();
@@ -496,6 +502,8 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
       state.renderToken++;
       stopSpeech();
       refreshBookView();
+    } else if (state.level === 'compile') {
+      goLibrary();
     } else if (state.level === 'book') {
       goLibrary();
     } else {
@@ -541,6 +549,12 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
         '</div>';
       return;
     }
+    setHeader({
+      backLabel: '‹ Vizör',
+      title: 'Kütüphane',
+      tools:
+        '<button type="button" class="tool-btn" data-action="open-compile" title="Sayfaları seçip yeni bir kitapta derle" aria-label="Sayfaları kitaba derle">Derle</button>',
+    });
     els.body.innerHTML = `<div class="book-list">${books.map((book) => {
       const title = escapeHtml(book.title || 'Kitap');
       const cover = book.cover
@@ -660,6 +674,126 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
   }
 
   // -------------------------------------------------------------------------
+  // Görünüm: Kitaba derle (sayfa seçimi)
+  // -------------------------------------------------------------------------
+
+  function updateCompileButton() {
+    const button = els.tools.querySelector('[data-action="compile-selected"]');
+    if (!button) return;
+    const count = state.compileSelection.size;
+    button.textContent = `Derle (${count})`;
+    button.disabled = count === 0;
+  }
+
+  function renderCompileView() {
+    stopSpeech();
+    revokeUrls();
+    const books = state.compileBooks;
+    const pages = state.compilePages;
+    setHeader({
+      backLabel: '‹ Kütüphane',
+      title: 'Kitaba Derle',
+      tools:
+        '<button type="button" class="tool-btn" data-action="compile-selected" disabled title="Seçilen sayfaları yeni bir kitapta derle">Derle (0)</button>',
+    });
+    els.searchWrap.hidden = true;
+    if (!pages.length) {
+      els.body.innerHTML =
+        '<div class="empty"><strong>Derlenecek sayfa yok</strong><span>Vizöre dönüp birkaç sayfa çekin, sonra buradan seçip kitaba dönüştürün.</span></div>';
+      return;
+    }
+    const byId = new Map(books.map((book) => [book.id, book]));
+    const groups = new Map();
+    for (const page of pages) {
+      if (!groups.has(page.bookId)) groups.set(page.bookId, []);
+      groups.get(page.bookId).push(page);
+    }
+    let html = '';
+    for (const [bookId, list] of groups) {
+      const book = byId.get(bookId);
+      html += `<section class="compile-group">`;
+      html += `<h2 class="compile-book-title">${escapeHtml(book ? book.title || 'Kitap' : 'Kitap')} · ${list.length} sayfa</h2>`;
+      html += '<div class="page-grid">';
+      for (const page of list) {
+        const label = page.pageNumber != null ? page.pageNumber : page.order + 1;
+        const selected = state.compileSelection.has(page.id);
+        const thumb = page.thumb ? `<img src="${registerUrl(page.thumb)}" alt="" loading="lazy">` : '';
+        html +=
+          `<button type="button" class="page-card${selected ? ' selected' : ''}" data-action="toggle-compile" data-id="${escapeHtml(page.id)}" aria-pressed="${selected}" aria-label="Sayfa ${escapeHtml(label)} seç">` +
+          thumb +
+          `<span class="page-badge">${escapeHtml(label)}</span>` +
+          '</button>';
+      }
+      html += '</div></section>';
+    }
+    els.body.innerHTML = html;
+    updateCompileButton();
+  }
+
+  async function openCompile() {
+    stopSpeech();
+    await flushText();
+    revokeUrls();
+    const token = ++state.renderToken;
+    const [books, pages] = await Promise.all([vault.listBooks(), vault.listAllPages()]);
+    if (token !== state.renderToken) return;
+    if (!pages.length) {
+      toast('Önce sayfa tarayın');
+      return;
+    }
+    state.level = 'compile';
+    state.bookId = null;
+    state.pageId = null;
+    state.book = null;
+    state.pages = [];
+    state.pageOcr = null;
+    state.query = '';
+    els.search.value = '';
+    state.compileBooks = books;
+    state.compilePages = pages;
+    state.compileSelection = new Set();
+    renderCompileView();
+  }
+
+  function toggleCompilePage(target) {
+    const id = target.dataset.id;
+    if (!id) return;
+    if (state.compileSelection.has(id)) state.compileSelection.delete(id);
+    else state.compileSelection.add(id);
+    const selected = state.compileSelection.has(id);
+    target.classList.toggle('selected', selected);
+    target.setAttribute('aria-pressed', String(selected));
+    updateCompileButton();
+  }
+
+  async function compileSelected() {
+    if (state.busy) return;
+    const pageIds = state.compilePages
+      .filter((page) => state.compileSelection.has(page.id))
+      .map((page) => page.id);
+    if (!pageIds.length) {
+      toast('Önce sayfa seçin');
+      return;
+    }
+    const entered = window.prompt('Yeni kitabın adı', 'Derlenmiş Kitap');
+    if (entered == null) return;
+    const title = entered.trim() || 'Derlenmiş Kitap';
+    state.busy = true;
+    try {
+      const book = await vault.compileBook({ title, pageIds });
+      state.compileSelection = new Set();
+      if (onLibraryChanged) onLibraryChanged();
+      toast(`${pageIds.length} sayfa kitaba derlendi ✓`);
+      await goBook(book.id);
+    } catch (error) {
+      console.warn('Derleme hatası', error);
+      toast(`Derleme başarısız: ${error && error.message ? error.message : 'bilinmeyen hata'}`);
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // Görünüm: Okuyucu
   // -------------------------------------------------------------------------
 
@@ -766,6 +900,15 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
         if (id) goPage(id);
         break;
       }
+      case 'open-compile':
+        openCompile();
+        break;
+      case 'toggle-compile':
+        toggleCompilePage(target);
+        break;
+      case 'compile-selected':
+        compileSelected();
+        break;
       case 'prev-page':
       case 'next-page': {
         if (target.disabled) break;

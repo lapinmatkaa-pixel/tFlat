@@ -68,27 +68,43 @@ function romanToInt(str) {
   return total;
 }
 
-/** "12", "- 7 -", "xiv", "(3)" gibi sayfa numarası belirteçlerini çözer. */
-export function parsePageToken(raw) {
-  const token = String(raw ?? '')
+/** Arapça-Hint, Farsça ve tam genişlikli rakamları ASCII'ye çevirir. */
+export function normalizeDigits(value) {
+  return String(value ?? '')
+    .replace(/[\u0660-\u0669]/g, (digit) => String(digit.charCodeAt(0) - 0x0660))
+    .replace(/[\u06f0-\u06f9]/g, (digit) => String(digit.charCodeAt(0) - 0x06f0))
+    .replace(/[\uff10-\uff19]/g, (digit) => String(digit.charCodeAt(0) - 0xff10));
+}
+
+function stripPagePunctuation(value) {
+  return String(value ?? '')
     .trim()
     .replace(/^[\s\-–—.·•()\[\]{}|_]+|[\s\-–—.·•()\[\]{}|_]+$/g, '');
+}
+
+const PAGE_LABEL_PREFIX = /^(?:sayfa|syf|sf|s|page|p|no|num|nr)\s*[.:#\-]?\s*(?=[0-9ivxlcdm])/i;
+
+/** "12", "Sayfa 12", "s. 7", "- 3 -", "xiv", "(3)", "١٢" gibi sayfa numarası belirteçlerini çözer. */
+export function parsePageToken(raw) {
+  let token = stripPagePunctuation(normalizeDigits(raw));
   if (!token) return null;
+  let labeled = false;
+  const prefix = PAGE_LABEL_PREFIX.exec(token);
+  if (prefix) {
+    labeled = true;
+    token = stripPagePunctuation(token.slice(prefix[0].length));
+    if (!token) return null;
+  }
   if (/^\d{1,4}$/.test(token)) {
     const number = parseInt(token, 10);
-    if (number >= 1 && number <= 9999) return { number, kind: 'arabic', token };
+    if (number >= 1 && number <= 9999) return { number, kind: 'arabic', token, labeled };
     return null;
   }
-  if (/^[ivxlcdm]+$/.test(token)) {
-    const number = romanToInt(token);
-    if (number >= 1 && number <= 399 && intToRoman(number) === token) {
-      return { number, kind: 'roman', token };
-    }
-  }
-  if (/^[IVXLCDM]{2,7}$/.test(token)) {
-    const number = romanToInt(token);
-    if (number >= 1 && number <= 399 && intToRoman(number) === token.toLowerCase()) {
-      return { number, kind: 'roman', token };
+  if (/^[ivxlcdm]{2,7}$/i.test(token) && (/^[ivxlcdm]+$/.test(token) || /^[IVXLCDM]+$/.test(token))) {
+    const lower = token.toLowerCase();
+    const number = romanToInt(lower);
+    if (number >= 1 && number <= 399 && intToRoman(number) === lower) {
+      return { number, kind: 'roman', token: lower, labeled };
     }
   }
   return null;
@@ -128,6 +144,7 @@ export function detectPageNumber(ocr = {}, options = {}) {
     if (inBottom) score += 1.5;
     if (Math.abs(cx - 0.5) <= 0.2) score += 1.25;
     if (parsed.kind === 'arabic') score += 0.5;
+    if (parsed.labeled) score += 0.75;
     if (word.confidence != null) score += clamp01(word.confidence) * 0.25;
     candidates.push({ ...parsed, score, zone: inBottom ? 'bottom' : 'top', box, origin: 'words' });
   }
@@ -142,6 +159,17 @@ export function detectPageNumber(ocr = {}, options = {}) {
       for (const entry of edgeLines) {
         const tokens = entry.line.split(/\s+/).filter(Boolean);
         if (tokens.length > 4) continue;
+        // "Sayfa 12", "s. 7" gibi etiketli tam satır en güçlü adaydır.
+        const whole = parsePageToken(entry.line);
+        if (whole && (whole.labeled || tokens.length === 1)) {
+          candidates.push({
+            ...whole,
+            score: (entry.zone === 'bottom' ? 4 : 3) + (whole.labeled ? 0.4 : 0),
+            zone: entry.zone,
+            box: null,
+            origin: 'text',
+          });
+        }
         for (let i = 0; i < tokens.length; i++) {
           const parsed = parsePageToken(tokens[i]);
           if (!parsed) continue;
@@ -149,6 +177,7 @@ export function detectPageNumber(ocr = {}, options = {}) {
           let score = entry.zone === 'bottom' ? 1.5 : 0.5;
           if (tokens.length === 1) score += 1;
           if (i === 0) score += 0.25;
+          if (parsed.labeled) score += 0.75;
           const othersPunctuation = tokens.every(
             (token, j) => j === i || /^[\s\-–—.·•()\[\]{}|_]+$/.test(token),
           );

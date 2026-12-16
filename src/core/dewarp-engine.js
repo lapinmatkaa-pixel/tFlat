@@ -295,8 +295,8 @@ export function perspectiveCorrect(imageData, corners, options = {}) {
   return { data: out, width: outWidth, height: outHeight };
 }
 
-function fitQuadratic(xs, ys) {
-  // y = a + b x + c x²  (en küçük kareler)
+function fitQuadratic(xs, ys, weights = null) {
+  // y = a + b x + c x²  (ağırlıklı en küçük kareler)
   const n = xs.length;
   let s0 = 0;
   let s1 = 0;
@@ -309,14 +309,15 @@ function fitQuadratic(xs, ys) {
   for (let i = 0; i < n; i++) {
     const x = xs[i];
     const x2 = x * x;
-    s0 += 1;
-    s1 += x;
-    s2 += x2;
-    s3 += x2 * x;
-    s4 += x2 * x2;
-    t0 += ys[i];
-    t1 += x * ys[i];
-    t2 += x2 * ys[i];
+    const w = weights ? Math.max(1e-6, weights[i]) : 1;
+    s0 += w;
+    s1 += w * x;
+    s2 += w * x2;
+    s3 += w * x2 * x;
+    s4 += w * x2 * x2;
+    t0 += w * ys[i];
+    t1 += w * x * ys[i];
+    t2 += w * x2 * ys[i];
   }
   try {
     const [a, b, c] = solveLinear(
@@ -351,11 +352,11 @@ function median3(values) {
  */
 export function flattenCurve(imageData, options = {}) {
   const { data, width, height } = imageData;
-  const stripCount = options.strips || 14;
-  const maxShiftRatio = options.maxShiftRatio || 0.055;
+  const stripCount = options.strips || 20;
+  const maxShiftRatio = options.maxShiftRatio || 0.06;
   const original = { data, width, height };
 
-  const targetWidth = 320;
+  const targetWidth = 400;
   const scale = Math.min(1, targetWidth / width);
   const dw = Math.max(48, Math.round(width * scale));
   const dh = Math.max(48, Math.round(height * scale));
@@ -392,19 +393,9 @@ export function flattenCurve(imageData, options = {}) {
   const inkRatio = inkTotal / (dw * dh);
   if (inkRatio < 0.004 || inkRatio > 0.5) return { imageData: original, applied: false, curve: 0 };
 
-  const smoothedGlobal = new Float32Array(dh);
-  for (let y = 0; y < dh; y++) {
-    const a = globalProfile[Math.max(0, y - 1)];
-    const b = globalProfile[y];
-    const c = globalProfile[Math.min(dh - 1, y + 1)];
-    smoothedGlobal[y] = (a + 2 * b + c) / 4;
-  }
-
   const maxShift = Math.max(2, Math.round(dh * maxShiftRatio));
-  const margin = maxShift + 2;
   const stripWidth = dw / stripCount;
-  const centers = [];
-  const shifts = [];
+  const kept = [];
   for (let s = 0; s < stripCount; s++) {
     const x0 = Math.round(s * stripWidth);
     const x1 = Math.max(x0 + 1, Math.round((s + 1) * stripWidth));
@@ -419,28 +410,77 @@ export function flattenCurve(imageData, options = {}) {
       stripInk += count;
     }
     if (stripInk < (x1 - x0) * dh * 0.004) continue;
-    let bestShift = 0;
+    kept.push({ center: (x0 + x1) / 2, profile, ink: stripInk });
+  }
+  if (kept.length < 4) return { imageData: original, applied: false, curve: 0 };
+
+  // Komşu şeritleri birbirine hizala ve kaymaları biriktir. Satır aralığından
+  // küçük adımlarla ilerlemek, periyodik metinde yanlış satıra kilitlenmeyi önler.
+  const maxStep = Math.max(2, Math.min(maxShift, Math.round(dh * 0.028)));
+  const margin = maxStep + 2;
+  const xs = [];
+  const shifts = [];
+  const weights = [];
+  let cumulative = 0;
+  for (let i = 0; i < kept.length; i++) {
+    const entry = kept[i];
+    xs.push((entry.center / dw) * 2 - 1);
+    weights.push(Math.sqrt(entry.ink));
+    if (i === 0) {
+      shifts.push(0);
+      continue;
+    }
+    const prev = kept[i - 1].profile;
+    const cur = entry.profile;
+    const scores = new Map();
+    let bestStep = 0;
     let bestScore = -Infinity;
-    for (let shift = -maxShift; shift <= maxShift; shift++) {
+    for (let step = -maxStep; step <= maxStep; step++) {
       let dot = 0;
       for (let y = margin; y < dh - margin; y++) {
-        dot += smoothedGlobal[y] * profile[y + shift];
+        dot += prev[y] * cur[y + step];
       }
-      // 0'a çok hafif eğilim: belirsiz durumlarda görüntüyü bozma.
-      const score = dot - Math.abs(shift) * 0.02 * (stripInk / dh);
+      const score = dot - Math.abs(step) * 0.02 * (entry.ink / dh);
+      scores.set(step, score);
       if (score > bestScore) {
         bestScore = score;
-        bestShift = shift;
+        bestStep = step;
       }
     }
-    centers.push((x0 + x1) / 2);
-    shifts.push(bestShift);
+    // Parabolik tepe kestirimi: tam piksel arası kayma daha yumuşak eğri verir.
+    let refined = bestStep;
+    if (bestStep > -maxStep && bestStep < maxStep) {
+      const s0 = scores.get(bestStep - 1);
+      const s2 = scores.get(bestStep + 1);
+      const denom = s0 - 2 * bestScore + s2;
+      if (denom < -1e-9) refined = bestStep + clamp((0.5 * (s0 - s2)) / denom, -0.5, 0.5);
+    }
+    cumulative += refined;
+    shifts.push(cumulative);
   }
-  if (shifts.length < 4) return { imageData: original, applied: false, curve: 0 };
 
-  const smoothedShifts = median3(shifts);
-  const xs = centers.map((center) => ((center / dw) * 2 - 1));
-  const fit = fitQuadratic(xs, smoothedShifts);
+  const initial = fitQuadratic(xs, shifts, weights);
+  // Aykırı şeritleri ele (metin olmayan bölgeler, fotoğraf vb.) ve yeniden oturt.
+  const residuals = shifts.map((value, index) => Math.abs(value - evalQuadratic(initial, xs[index])));
+  const sortedResiduals = [...residuals].sort((a, b) => a - b);
+  const medianResidual = sortedResiduals[Math.floor(sortedResiduals.length / 2)] || 0;
+  const tolerance = Math.max(1.2, medianResidual * 2.5);
+  const keepX = [];
+  const keepY = [];
+  const keepW = [];
+  for (let i = 0; i < xs.length; i++) {
+    if (residuals[i] <= tolerance) {
+      keepX.push(xs[i]);
+      keepY.push(shifts[i]);
+      keepW.push(weights[i]);
+    }
+  }
+  let fit = keepX.length >= 5 ? fitQuadratic(keepX, keepY, keepW) : initial;
+  // Ortalama kaymayı sıfırla: sayfa dikeyde ortada kalsın, kenarlarda boşluk oluşmasın.
+  let meanShift = 0;
+  for (let i = 0; i <= 20; i++) meanShift += evalQuadratic(fit, (i / 20) * 2 - 1);
+  meanShift /= 21;
+  fit = { a: fit.a - meanShift, b: fit.b, c: fit.c };
 
   let maxAbs = 0;
   for (let x = 0; x <= 20; x++) {
@@ -522,29 +562,45 @@ function percentileFromHistogram(hist, total, fraction) {
 }
 
 /**
- * Gölge temizleme: düşük çözünürlüklü aydınlatma haritası çıkarır,
- * pikselleri bu haritaya böler (retinex benzeri) ve kontrastı dengeler.
+ * Gölge temizleme + görüntü geliştirme:
+ *  - Hücre bazlı zemin haritası (üst yüzdelik) çıkarır; sayfa zemini koyulaşmaz.
+ *  - Pikselleri bu haritaya böler (retinex benzeri düzeltme).
+ *  - Kağıdın renk tonunu nötrleştirir (sarılık/mavi ton dengesi).
+ *  - Histogramdan kontrastı dengeler.
+ *  - Unsharp mask ile metin kenarlarını keskinleştirir.
  * Dönüş: { data, width, height }.
  */
 export function removeShadows(imageData, options = {}) {
   const target = options.target || 248;
+  const backgroundPercentile = clamp(options.backgroundPercentile ?? 0.82, 0.5, 0.98);
+  const sharpen = options.sharpen != null ? Number(options.sharpen) : 0.5;
+  const balance = options.balance !== false;
   const { data, width, height } = imageData;
 
   const cell = Math.max(8, Math.round(Math.min(width, height) / 44));
   const gw = Math.ceil(width / cell);
   const gh = Math.ceil(height / cell);
   const grid = new Float32Array(gw * gh);
-  const counts = new Uint32Array(gw * gh);
-  for (let y = 0; y < height; y++) {
-    const gy = Math.min(gh - 1, Math.floor(y / cell));
-    for (let x = 0; x < width; x++) {
-      const gx = Math.min(gw - 1, Math.floor(x / cell));
-      const p = (y * width + x) * 4;
-      grid[gy * gw + gx] += data[p] * 0.299 + data[p + 1] * 0.587 + data[p + 2] * 0.114;
-      counts[gy * gw + gx]++;
+  const cellHist = new Uint32Array(256);
+  for (let gy = 0; gy < gh; gy++) {
+    const yStart = gy * cell;
+    const yEnd = Math.min(height, yStart + cell);
+    for (let gx = 0; gx < gw; gx++) {
+      const xStart = gx * cell;
+      const xEnd = Math.min(width, xStart + cell);
+      cellHist.fill(0);
+      let total = 0;
+      for (let y = yStart; y < yEnd; y++) {
+        let p = (y * width + xStart) * 4;
+        for (let x = xStart; x < xEnd; x++, p += 4) {
+          const lum = clamp(Math.round(data[p] * 0.299 + data[p + 1] * 0.587 + data[p + 2] * 0.114), 0, 255);
+          cellHist[lum]++;
+          total++;
+        }
+      }
+      grid[gy * gw + gx] = total ? percentileFromHistogram(cellHist, total, backgroundPercentile) : 128;
     }
   }
-  for (let i = 0; i < grid.length; i++) grid[i] = counts[i] ? grid[i] / counts[i] : 128;
   const illumination = boxBlurGrid(grid, gw, gh, 2);
 
   const out = new Uint8ClampedArray(data.length);
@@ -570,12 +626,41 @@ export function removeShadows(imageData, options = {}) {
       const top = illumination[y0 * gw + x0] * (1 - wx) + illumination[y0 * gw + x1] * wx;
       const bottom = illumination[y1 * gw + x0] * (1 - wx) + illumination[y1 * gw + x1] * wx;
       const bg = top * (1 - wy) + bottom * wy;
-      const gain = clamp(target / Math.max(bg, 24), 0.55, 3.4);
+      const gain = clamp(target / Math.max(bg, 24), 0.55, 3.6);
       const o = (y * width + x) * 4;
       out[o] = data[o] * gain;
       out[o + 1] = data[o + 1] * gain;
       out[o + 2] = data[o + 2] * gain;
       out[o + 3] = 255;
+    }
+  }
+
+  // Beyaz dengesi: parlak (kağıt) piksellerin üzerinden renk tonunu nötrleştir.
+  if (balance) {
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let count = 0;
+    const step = Math.max(1, Math.floor((width * height) / 30000));
+    for (let i = 0; i < width * height; i += step) {
+      const p = i * 4;
+      const lum = out[p] * 0.299 + out[p + 1] * 0.587 + out[p + 2] * 0.114;
+      if (lum < 165) continue;
+      sumR += out[p];
+      sumG += out[p + 1];
+      sumB += out[p + 2];
+      count++;
+    }
+    if (count > 50) {
+      const avg = (sumR + sumG + sumB) / (3 * count);
+      const gainR = clamp(avg / Math.max(1, sumR / count), 0.82, 1.22);
+      const gainB = clamp(avg / Math.max(1, sumB / count), 0.82, 1.22);
+      if (Math.abs(gainR - 1) > 0.008 || Math.abs(gainB - 1) > 0.008) {
+        for (let p = 0; p < out.length; p += 4) {
+          out[p] = out[p] * gainR;
+          out[p + 2] = out[p + 2] * gainB;
+        }
+      }
     }
   }
 
@@ -604,7 +689,149 @@ export function removeShadows(imageData, options = {}) {
     out[o + 1] = lut[out[o + 1]];
     out[o + 2] = lut[out[o + 2]];
   }
+
+  // Unsharp mask: metin kenarlarını belirginleştir.
+  if (sharpen > 0.01) {
+    const n = width * height;
+    const lum = new Float32Array(n);
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      lum[i] = out[p] * 0.299 + out[p + 1] * 0.587 + out[p + 2] * 0.114;
+    }
+    const blur = boxBlurGrid(lum, width, height, 1);
+    const amount = clamp(sharpen, 0, 1.5);
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      const delta = (lum[i] - blur[i]) * amount;
+      if (delta > -0.5 && delta < 0.5) continue;
+      out[p] = clamp(out[p] + delta, 0, 255);
+      out[p + 1] = clamp(out[p + 1] + delta, 0, 255);
+      out[p + 2] = clamp(out[p + 2] + delta, 0, 255);
+    }
+  }
   return { data: out, width, height };
+}
+
+/**
+ * Belge modu için ince eğiklik (skew) düzeltmesi: telefon tutuşundan kalan
+ * ±4° eğikliği metin satırlarının yatay izdüşüm keskinliğine bakarak bulur.
+ * Dönüş: { imageData, applied, angle }.
+ */
+export function deskew(imageData, options = {}) {
+  const maxAngle = options.maxAngle ?? 4; // derece
+  const { data, width, height } = imageData;
+  const original = { data, width, height };
+  if (Math.min(width, height) < 160) return { imageData: original, applied: false, angle: 0 };
+
+  const targetWidth = 280;
+  const scale = Math.min(1, targetWidth / width);
+  const sw = Math.max(48, Math.round(width * scale));
+  const sh = Math.max(48, Math.round(height * scale));
+  const gray = new Float32Array(sw * sh);
+  for (let y = 0; y < sh; y++) {
+    const py = Math.min(height - 1, Math.floor((y + 0.5) / scale));
+    const row = py * width * 4;
+    for (let x = 0; x < sw; x++) {
+      const px = Math.min(width - 1, Math.floor((x + 0.5) / scale));
+      const p = row + px * 4;
+      gray[y * sw + x] = data[p] * 0.299 + data[p + 1] * 0.587 + data[p + 2] * 0.114;
+    }
+  }
+  let mean = 0;
+  for (let i = 0; i < gray.length; i++) mean += gray[i];
+  mean /= gray.length;
+  let variance = 0;
+  for (let i = 0; i < gray.length; i++) variance += (gray[i] - mean) ** 2;
+  const std = Math.sqrt(variance / gray.length);
+  if (std < 8) return { imageData: original, applied: false, angle: 0 };
+
+  const inkThreshold = mean - 0.35 * std;
+  const ink = [];
+  for (let y = 0; y < sh; y++) {
+    const row = y * sw;
+    for (let x = 0; x < sw; x++) {
+      if (gray[row + x] < inkThreshold) ink.push(x, y);
+    }
+  }
+  if (ink.length < 400) return { imageData: original, applied: false, angle: 0 };
+
+  const scoreAngle = (angle) => {
+    const slope = Math.tan((angle * Math.PI) / 180);
+    const bins = new Float32Array(sh + sw);
+    const offset = sh * 0.25;
+    for (let i = 0; i < ink.length; i += 2) {
+      const bin = ink[i + 1] - ink[i] * slope;
+      const index = Math.max(0, Math.min(bins.length - 2, Math.floor(bin + offset)));
+      bins[index]++;
+    }
+    let sum = 0;
+    for (let i = 0; i < bins.length; i++) sum += bins[i];
+    let score = 0;
+    for (let i = 0; i < bins.length; i++) score += (bins[i] * bins[i]) / (sum || 1);
+    return score;
+  };
+
+  let bestAngle = 0;
+  let bestScore = -Infinity;
+  for (let angle = -maxAngle; angle <= maxAngle + 1e-9; angle += 0.5) {
+    const score = scoreAngle(angle);
+    if (score > bestScore) {
+      bestScore = score;
+      bestAngle = angle;
+    }
+  }
+  const coarse = bestAngle;
+  for (let step = -4; step <= 4; step++) {
+    if (step === 0) continue;
+    const angle = coarse + step * 0.1;
+    if (Math.abs(angle) > maxAngle + 0.25) continue;
+    const score = scoreAngle(angle);
+    if (score > bestScore) {
+      bestScore = score;
+      bestAngle = angle;
+    }
+  }
+  if (Math.abs(bestAngle) < 0.3) return { imageData: original, applied: false, angle: 0 };
+
+  const rad = (bestAngle * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const cx = (width - 1) / 2;
+  const cy = (height - 1) / 2;
+  const out = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const dy = y - cy;
+    for (let x = 0; x < width; x++) {
+      const dx = x - cx;
+      const sx = cos * dx - sin * dy + cx;
+      const sy = sin * dx + cos * dy + cy;
+      const oi = (y * width + x) * 4;
+      if (sx < 0 || sy < 0 || sx > width - 1 || sy > height - 1) {
+        out[oi] = 255;
+        out[oi + 1] = 255;
+        out[oi + 2] = 255;
+        out[oi + 3] = 255;
+        continue;
+      }
+      const x0 = Math.floor(sx);
+      const y0 = Math.floor(sy);
+      const fx = sx - x0;
+      const fy = sy - y0;
+      const x1 = Math.min(width - 1, x0 + 1);
+      const y1 = Math.min(height - 1, y0 + 1);
+      const i00 = (y0 * width + x0) * 4;
+      const i10 = (y0 * width + x1) * 4;
+      const i01 = (y1 * width + x0) * 4;
+      const i11 = (y1 * width + x1) * 4;
+      const w00 = (1 - fx) * (1 - fy);
+      const w10 = fx * (1 - fy);
+      const w01 = (1 - fx) * fy;
+      const w11 = fx * fy;
+      out[oi] = data[i00] * w00 + data[i10] * w10 + data[i01] * w01 + data[i11] * w11;
+      out[oi + 1] = data[i00 + 1] * w00 + data[i10 + 1] * w10 + data[i01 + 1] * w01 + data[i11 + 1] * w11;
+      out[oi + 2] = data[i00 + 2] * w00 + data[i10 + 2] * w10 + data[i01 + 2] * w01 + data[i11 + 2] * w11;
+      out[oi + 3] = 255;
+    }
+  }
+  return { imageData: { data: out, width, height }, applied: true, angle: bestAngle };
 }
 
 /**
@@ -615,7 +842,8 @@ export function removeShadows(imageData, options = {}) {
  */
 export function process(imageData, options = {}) {
   const { corners = null, mode = 'document', shadow = true, flatten = null } = options;
-  const meta = { perspective: false, flattened: false, curve: 0, shadow: false, edges: null };
+  const isBook = mode === 'book';
+  const meta = { perspective: false, flattened: false, curve: 0, deskew: 0, shadow: false, edges: null };
   let current = { data: imageData.data, width: imageData.width, height: imageData.height };
   const quad = corners ? orderCorners(corners) : detectQuad(imageData);
   meta.edges = quad;
@@ -630,7 +858,16 @@ export function process(imageData, options = {}) {
     current = { data: new Uint8ClampedArray(imageData.data), width: imageData.width, height: imageData.height };
   }
 
-  const shouldFlatten = flatten === true || (flatten !== false && mode === 'book');
+  // Belge modu: kalan küçük eğikliği düzelt, güçlü keskinleştirme uygula.
+  if (!isBook) {
+    const deskewed = deskew(current);
+    if (deskewed.applied) {
+      current = deskewed.imageData;
+      meta.deskew = deskewed.angle;
+    }
+  }
+
+  const shouldFlatten = flatten === true || (flatten !== false && isBook);
   if (shouldFlatten && Math.min(current.width, current.height) >= 160) {
     const result = flattenCurve(current);
     if (result.applied) {
@@ -641,7 +878,7 @@ export function process(imageData, options = {}) {
   }
 
   if (shadow) {
-    current = removeShadows(current);
+    current = removeShadows(current, isBook ? { sharpen: 0.45, target: 248 } : { sharpen: 0.7, target: 250 });
     meta.shadow = true;
   }
 

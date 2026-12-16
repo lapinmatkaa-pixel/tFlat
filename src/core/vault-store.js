@@ -620,6 +620,12 @@ export class VaultStore {
     return requestToPromise(this.db.transaction('pages').objectStore('pages').get(id));
   }
 
+  /** Tüm kitaplardaki sayfaları (kitap ve sıra bilgisiyle) döndürür. */
+  async listAllPages() {
+    const pages = await requestToPromise(this.db.transaction('pages').objectStore('pages').getAll());
+    return pages.sort((a, b) => (a.bookId === b.bookId ? a.order - b.order : String(a.bookId).localeCompare(String(b.bookId))));
+  }
+
   /** Yeni sayfa ekler; sıra numarası otomatik atanır, kitap sayacı güncellenir. */
   async addPage(bookId, data = {}) {
     const tx = this.db.transaction(['books', 'pages'], 'readwrite');
@@ -717,6 +723,50 @@ export class VaultStore {
     }
     await transactionDone(tx);
     return record;
+  }
+
+  /**
+   * Seçilen sayfaları yeni bir kitapta derler. Sayfalar kaynak kitapta kalır;
+   * görüntü, küçük resim, sayfa numarası ve metin katmanı kopyalanır, ardından
+   * algılanan sayfa numaralarına göre otomatik sıralanır.
+   */
+  async compileBook({ title, pageIds = [], mode = null } = {}) {
+    const unique = [...new Set(pageIds)];
+    if (!unique.length) throw new Error('Derlenecek sayfa seçilmedi');
+    const sources = [];
+    for (const id of unique) {
+      const page = await this.getPage(id);
+      if (page) sources.push(page);
+    }
+    if (!sources.length) throw new Error('Seçilen sayfalar bulunamadı');
+    const inferredMode = mode === 'book' || mode === 'document'
+      ? mode
+      : sources.every((page) => page.mode === sources[0].mode)
+        ? sources[0].mode
+        : 'book';
+    const cleanTitle = String(title || '').trim() || (inferredMode === 'book' ? 'Kitap' : 'Belge');
+    const book = await this.createBook({ title: cleanTitle, mode: inferredMode });
+    for (const source of sources) {
+      const created = await this.addPage(book.id, {
+        width: source.width,
+        height: source.height,
+        image: source.image,
+        thumb: source.thumb,
+        mode: source.mode || inferredMode,
+        pageNumber: Number.isFinite(source.pageNumber) ? source.pageNumber : null,
+      });
+      const ocr = await this.getOcr(source.id);
+      if (ocr && ((ocr.text && ocr.text.trim()) || (ocr.words && ocr.words.length))) {
+        await this.setPageOcr(created.id, {
+          text: ocr.text,
+          words: ocr.words,
+          status: ocr.status || 'ok',
+          engine: ocr.engine || 'manual',
+        });
+      }
+    }
+    await this.sortPages(book.id);
+    return this.getBook(book.id);
   }
 
   /** Sayfaları algılanan sayfa numaralarına göre otomatik sıralar. */

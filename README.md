@@ -15,8 +15,10 @@ vFlat'tan ilham alan ama tamamen özgün, karanlık temalı, mobil öncelikli ve
 | Kamera | Arka kamera, 4K'ya kadar ideal çözünürlük, cihaz destekliyorsa flaş |
 | Kalite koruması | Bulanıklık (Laplacian varyansı), karanlık (ortalama parlaklık), sayfa yok / sayfa tüm kareyi kaplıyor |
 | Otomatik çekim | Sayfa kenarı kararlı ve kalite yeterliyken kendiliğinden çekim; aynı sayfanın üst üste çekilmesini engelleyen imza denetimi |
-| Düzeltme | Perspektif (homografi), kitap modunda eğri sayfa düzleştirme (metin satırı izleme + ikinci derece eğri), gölge temizleme |
-| OCR katmanı | Takılabilir motor, sayfa numarası algılama, otomatik sıralama, kelime kutulu arama dizini |
+| Düzeltme | Perspektif (homografi), kitap modunda eğri sayfa düzleştirme (şerit eşleme + ikinci derece eğri), belge modunda ince eğiklik (skew) düzeltme |
+| Görüntü geliştirme | Zemin haritasıyla gölge temizleme, beyaz dengesi, kontrast germe, unsharp mask ile keskinleştirme |
+| OCR katmanı | Takılabilir motor, sayfa numarası algılama ("Sayfa 12", "s. 7", Arapça-Hint rakamları dâhil), otomatik sıralama, kelime kutulu arama dizini |
+| Kitaba derleme | Kütüphanede **Derle** ile kitaplar arası sayfa seçip yeni bir kitapta toplama (metin katmanı ve sayfa numaraları korunur) |
 | Depolama | IndexedDB: kitaplar, sayfalar (JPEG görüntü + küçük resim), OCR metin katmanı |
 | Okuyucu | Görüntü, düzenlenebilir metin katmanı, Kopyala / Çeviri / TTS / Aranabilir PDF |
 | Dışa aktarma | Aranabilir PDF (görünmez OCR metin katmanı ile), EPUB 3 (görüntü sayfaları + gizli OCR metni) |
@@ -80,13 +82,14 @@ python3 -m http.server 3000
 - `orderCorners(points)`: köşeleri sol üst → sağ üst → sağ alt → sol alt sırasına koyar.
 - `computeHomography(from, to)`: 4 nokta çiftinden 3×3 homografi çözer (Gauss-Jordan).
 - `perspectiveCorrect(imageData, corners)`: hedef dikdörtgenden kaynağa ters eşleme + bilineer örnekleme.
-- `flattenCurve(imageData)`: sayfayı dikey şeritlere böler, metin satırı profillerini genel profille korelasyona sokarak her şeridin dikey kaymasını bulur, ikinci derece eğri oturtur ve kolonları geri kaydırır. Kitap modunda otomatik uygulanır.
-- `removeShadows(imageData)`: düşük çözünürlüklü aydınlatma haritası (kutu bulanıklığı) ile piksel bazlı kazanç + histogram germe.
-- `process(imageData, { corners, mode, shadow, flatten })`: tam hat; `{ imageData, width, height, meta }` döndürür. Çıktı `new ImageData(data, width, height)` ile kullanılabilir.
+- `flattenCurve(imageData)`: sayfayı 20 dikey şeride böler, komşu şerit profillerini korelasyona sokup alt piksel inceliğinde kaymaları biriktirir (satır aralığına kilitlenmez), ağırlıklı ikinci derece eğri oturtur, aykırı şeritleri eler ve kolonları geri kaydırır. Kitap modunda otomatik uygulanır.
+- `deskew(imageData)`: belge modunda ±4° ince eğikliği metin satırı izdüşüm keskinliğiyle bulur ve bilineer örneklemeyle döndürür. `{ imageData, applied, angle }` döner.
+- `removeShadows(imageData, { target, backgroundPercentile, sharpen, balance })`: hücre bazlı üst yüzdelik zemin haritası (kutu bulanıklığı) ile piksel kazancı, parlak piksellerden beyaz dengesi, histogram germe ve unsharp mask keskinleştirme.
+- `process(imageData, { corners, mode, shadow, flatten })`: tam hat; `{ imageData, width, height, meta }` döndürür (`meta`: `perspective`, `flattened`, `curve`, `deskew`, `shadow`, `edges`). Belge modunda eğiklik düzeltilir ve daha güçlü keskinleştirme kullanılır. Çıktı `new ImageData(data, width, height)` ile kullanılabilir.
 
 ### `ocr-indexer.js`
 
-- `parsePageToken("– 12 –")`, `detectPageNumber({ words, text })`: Arap ve Roma rakamlarını, üst/alt kenar bölgesindeki konum ve ortalanma puanına göre değerlendirir; düz metin için ilk/son satır yedeği vardır.
+- `parsePageToken("– 12 –")`, `detectPageNumber({ words, text })`: Arap ve Roma rakamlarını, `Sayfa 12` / `s. 7` / `p. 12` etiketlerini, Arapça-Hint/Farsça/tam genişlikli rakamları (`normalizeDigits`) çözer; üst/alt kenar bölgesindeki konum ve ortalanma puanına göre değerlendirir; düz metin için ilk/son satır yedeği vardır.
 - `inferMissingNumbers(pages)`: numarasız sayfaları komşu numaralı sayfalardan türetir.
 - `autoOrderPages(pages)`: algılanan sayfa numaralarına göre sıralar; numarasız sayfalar yakalama sırasını korur ve komşu numaralı sayfaların arasına orantılı yerleşir.
 - `buildSearchIndex(pages)`, `searchIndex(index, query)`, `searchPages(pages, query)`: Türkçe diakritikleri sadeleştiren (İ/I/ı, ğ, ş, ç, ö, ü) ters dizin; tüm sorgu kelimelerini içeren sayfaları puanlar, eşleşen kelime kutularını ve bağlam parçasını döndürür.
@@ -131,7 +134,7 @@ IndexedDB veritabanı: `tflat-vault` (sürüm 1).
 | `pages` | `id` | `bookId`, `order`, `pageNumber`, `width`, `height`, `image` (JPEG Blob), `thumb` (Blob), `mode`, `createdAt` — dizinler: `bookId`, `bookId_order` |
 | `ocr` | `pageId` | `bookId`, `text`, `words` (normalize kutular), `status`, `engine`, `updatedAt` — dizin: `bookId` |
 
-`VaultStore` API'si: `VaultStore.open()`, `listBooks()`, `getBook()`, `createBook()`, `updateBook()`, `renameBook()`, `deleteBook()`, `listPages()`, `getPage()`, `addPage()`, `deletePage()`, `getOcr()`, `setPageOcr()`, `sortPages()`, `search(query, { bookId })`, `getStats()`, `exportPDF(bookId)`, `exportEPUB(bookId)`, `close()`.
+`VaultStore` API'si: `VaultStore.open()`, `listBooks()`, `getBook()`, `createBook()`, `updateBook()`, `renameBook()`, `deleteBook()`, `listPages()`, `getPage()`, `listAllPages()`, `addPage()`, `deletePage()`, `compileBook({ title, pageIds, mode? })`, `getOcr()`, `setPageOcr()`, `sortPages()`, `search(query, { bookId })`, `getStats()`, `exportPDF(bookId)`, `exportEPUB(bookId)`, `close()`.
 
 Dışa aktarma (saf JavaScript, sıfır bağımlılık):
 
@@ -145,6 +148,7 @@ Dışa aktarma (saf JavaScript, sıfır bağımlılık):
 2. **Çekim**: deklanşöre dokunma veya otomatik tetikleme → perspektif/eğri/gölge düzeltmesi → OCR (varsa) → sayfa numarası → JPEG olarak kasaya kayıt → otomatik sıralama.
 3. **Kitaplar**: çekimler moda göre etkin kitaba eklenir (`Kitap N` / `Belge N`). Stüdyoda bir kitap açıldığında o modun etkin kitabı olur. Kitap adına dokunarak yeniden adlandırılır.
 4. **Kitap görünümü**: sayfa ızgarası, `PDF`, `EPUB`, silme; arama bu kitapla sınırlıdır.
+   - **Kitaba derle** (kütüphane başlığındaki `Derle`): tüm kitapların sayfaları listelenir; seçilen sayfalar ad verilerek yeni bir kitaba kopyalanır (görüntü, küçük resim, sayfa numarası, metin katmanı), algılanan numaralara göre sıralanır.
 5. **Okuyucu**: sayfa görüntüsü, önceki/sonraki, sayfa silme; metin katmanı alanı; **Kopyala**, **Çeviri**, **TTS**, **Aranabilir PDF**.
    - Çeviri, seçili metni Google Çeviri'yi yeni sekmede açar (açık kullanıcı eylemi; çeviri hedefi basit dil sezgisiyle `tr` veya `en` seçilir).
    - TTS tarayıcının `speechSynthesis` API'sini kullanır; dil `tr-TR` / `en-US` sezgisiyle seçilir.
