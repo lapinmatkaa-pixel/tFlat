@@ -1,0 +1,11 @@
+{
+  "name": "tflat",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "vFlat'tan ilham alan, tamamen yerel, karanlık temalı kitap/belge tarama PWA'sı.",
+  "scripts": {
+    "dev": "node scripts/serve.mjs",
+    "start": "node scripts/serve.mjs"
+  }
+}
