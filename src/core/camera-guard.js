@@ -49,6 +49,19 @@ const MAX_CAPTURE_EDGE = 2048;
 
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
 
+const FACING_LABELS = {
+  user: /(front|user|face|facetime|selfie|webcam|ön|frontal|delantera)/i,
+  environment: /(back|rear|environment|arka|trasera|posterior)/i,
+};
+
+/** Cihaz etiketinden kamera yönünü tahmin eder; bilinemezse null döner. */
+export function guessFacing(label) {
+  const text = String(label || '');
+  if (FACING_LABELS.environment.test(text)) return 'environment';
+  if (FACING_LABELS.user.test(text)) return 'user';
+  return null;
+}
+
 /** RGBA ImageData benzeri nesneyi gri tonlamaya çevirir (0-255). */
 export function toGrayscale(imageData) {
   const { data, width, height } = imageData;
@@ -294,6 +307,14 @@ export class CameraGuard {
     this.busy = false;
     this.torchOn = false;
     this.torchSupported = false;
+    this.capabilities = {}; // etkin kameranın desteklediği yetenekler (odak, pozlama, flaş)
+    this.facing = 'environment'; // etkin kamera yönü: 'environment' (arka) | 'user' (ön)
+    this.deviceId = null;
+    this.cameras = [];
+    this._exposureAdjustable = false;
+    this._exposureValue = 0;
+    this._lastExposureAdjust = 0;
+    this._focusTimer = null;
     this.quad = null; // yumuşatılmış normalize köşeler
     this.stableFrames = 0;
     this.lastCaptureAt = 0;
@@ -310,7 +331,171 @@ export class CameraGuard {
     return MODE_CONFIG[this.mode] || MODE_CONFIG.document;
   }
 
-  async start() {
+  _videoConstraints(facing, deviceId = null, exact = false) {
+    const video = { width: { ideal: 3840 }, height: { ideal: 2160 } };
+    if (deviceId) video.deviceId = { exact: deviceId };
+    else if (facing) video.facingMode = exact ? { exact: facing } : { ideal: facing };
+    return video;
+  }
+
+  async _activate(stream, generation, preferredFacing) {
+    if (generation !== this._generation) {
+      stream.getTracks().forEach((track) => track.stop());
+      return false;
+    }
+    const track = stream.getVideoTracks()[0];
+    const settings = (track && track.getSettings && track.getSettings()) || {};
+    this.stream = stream;
+    this.deviceId = settings.deviceId || null;
+    this.facing =
+      settings.facingMode === 'user' || settings.facingMode === 'environment'
+        ? settings.facingMode
+        : guessFacing(track && track.label) || preferredFacing || 'environment';
+    const capabilities = (track && track.getCapabilities && track.getCapabilities()) || {};
+    this.capabilities = capabilities;
+    this.torchSupported = Boolean(capabilities.torch);
+    this.torchOn = false;
+    this._exposureAdjustable = capabilities.exposureCompensation != null;
+    this._exposureValue = 0;
+    this._lastExposureAdjust = 0;
+    this.quad = null;
+    this.stableFrames = 0;
+    this.lastQuality = null;
+    this.video.srcObject = stream;
+    this.video.muted = true;
+    this.video.playsInline = true;
+    await this._applyDefaults(track, capabilities);
+    try {
+      await this.video.play();
+    } catch {
+      // otomatik oynatma engellendiyse ilk kullanıcı hareketinde başlar
+    }
+    if (generation !== this._generation) {
+      stream.getTracks().forEach((track) => track.stop());
+      if (this.video.srcObject === stream) this.video.srcObject = null;
+      return false;
+    }
+    this.running = true;
+    this._schedule();
+    return true;
+  }
+
+  /**
+   * Kamera açılınca desteklenen sürekli odaklama, pozlama ve beyaz dengesini açar.
+   * Böylece sayfa hareket ederken odak ve parlaklık kendiliğinden takip edilir.
+   */
+  async _applyDefaults(track, capabilities = {}) {
+    if (!track || typeof track.applyConstraints !== 'function') return;
+    const advanced = [];
+    if (Array.isArray(capabilities.focusMode) && capabilities.focusMode.includes('continuous')) {
+      advanced.push({ focusMode: 'continuous' });
+    }
+    if (Array.isArray(capabilities.exposureMode) && capabilities.exposureMode.includes('continuous')) {
+      advanced.push({ exposureMode: 'continuous' });
+    }
+    if (Array.isArray(capabilities.whiteBalanceMode) && capabilities.whiteBalanceMode.includes('continuous')) {
+      advanced.push({ whiteBalanceMode: 'continuous' });
+    }
+    if (!advanced.length) return;
+    try {
+      await track.applyConstraints({ advanced });
+    } catch {
+      // Cihaz ayarı reddederse kamera akışı çalışmaya devam eder.
+    }
+  }
+
+  /** Destekleyen cihazlarda verilen noktaya odaklanır ve pozlamayı oraya göre ayarlar. */
+  async focusAt(x = 0.5, y = 0.5) {
+    const track = this.stream && this.stream.getVideoTracks()[0];
+    if (!this.running || !track) return { ok: false, reason: 'not-running' };
+    const capabilities = (track.getCapabilities && track.getCapabilities()) || this.capabilities || {};
+    const nx = Number.isFinite(Number(x)) ? clamp(Number(x), 0, 1) : 0.5;
+    const ny = Number.isFinite(Number(y)) ? clamp(Number(y), 0, 1) : 0.5;
+    const poi = capabilities.pointsOfInterest;
+    const supportsPoints = Array.isArray(poi) ? poi.some(Boolean) : Boolean(poi);
+    const modes = Array.isArray(capabilities.focusMode) ? capabilities.focusMode : [];
+    const mode = modes.includes('single-shot') ? 'single-shot' : modes.includes('continuous') ? 'continuous' : null;
+    if (!supportsPoints && !mode) return { ok: false, reason: 'unsupported' };
+
+    let metered = false;
+    if (supportsPoints) {
+      const constraint = { pointsOfInterest: [{ x: nx, y: ny }] };
+      if (mode) constraint.focusMode = mode;
+      try {
+        await track.applyConstraints({ advanced: [constraint] });
+        metered = true;
+      } catch {
+        metered = false;
+      }
+    }
+    if (!metered) {
+      if (!mode) return { ok: false, reason: 'failed' };
+      try {
+        await track.applyConstraints({ advanced: [{ focusMode: mode }] });
+      } catch {
+        return { ok: false, reason: 'failed' };
+      }
+    }
+    if (mode === 'single-shot') {
+      clearTimeout(this._focusTimer);
+      this._focusTimer = setTimeout(() => this._restoreContinuousFocus(track), 900);
+    }
+    return { ok: true, metering: metered, mode };
+  }
+
+  async _restoreContinuousFocus(track) {
+    if (!track || track.readyState === 'ended') return;
+    if (!this.stream || this.stream.getVideoTracks()[0] !== track) return;
+    try {
+      await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+    } catch {
+      // yoksay
+    }
+  }
+
+  /** Pozlama telafisi destekleniyorsa karanlık karede kademeli olarak açar. */
+  _exposureRange() {
+    const value = this.capabilities ? this.capabilities.exposureCompensation : null;
+    if (Array.isArray(value) && value.length >= 2 && Number.isFinite(Number(value[0])) && Number.isFinite(Number(value[1]))) {
+      return { min: Number(value[0]), max: Number(value[1]), step: 0.5 };
+    }
+    if (value && typeof value === 'object' && Number.isFinite(value.min) && Number.isFinite(value.max)) {
+      return { min: value.min, max: value.max, step: Number.isFinite(value.step) && value.step > 0 ? value.step : 0.5 };
+    }
+    return { min: -3, max: 3, step: 0.5 };
+  }
+
+  _maybeAdjustExposure(brightness, now) {
+    if (!this._exposureAdjustable || !this.running || this.busy) return;
+    if (now - this._lastExposureAdjust < 1400) return;
+    const range = this._exposureRange();
+    let target = this._exposureValue;
+    if (brightness < this.config.minBrightness && this._exposureValue < range.max) {
+      target = Math.min(range.max, this._exposureValue + range.step);
+    } else if (brightness > 205 && this._exposureValue > 0) {
+      target = Math.max(0, this._exposureValue - range.step);
+    }
+    if (target === this._exposureValue) return;
+    const track = this.stream && this.stream.getVideoTracks()[0];
+    if (!track || typeof track.applyConstraints !== 'function') return;
+    this._lastExposureAdjust = now;
+    const previous = this._exposureValue;
+    this._exposureValue = target;
+    track.applyConstraints({ advanced: [{ exposureCompensation: target }] }).catch(() => {
+      this._exposureValue = previous;
+      this._exposureAdjustable = false;
+    });
+  }
+
+  /** Kullanılabilir kameraları (video girişleri) listeler. */
+  async listCameras() {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') return [];
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    this.cameras = devices.filter((device) => device.kind === 'videoinput');
+    return this.cameras;
+  }
+
+  async start(facing = this.facing) {
     this.stop();
     const generation = ++this._generation;
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
@@ -318,33 +503,157 @@ export class CameraGuard {
       error.name = 'NotSupportedError';
       throw error;
     }
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: { ideal: 'environment' },
-        width: { ideal: 3840 },
-        height: { ideal: 2160 },
-      },
-    });
+    const prefer = facing === 'user' ? 'user' : 'environment';
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: this._videoConstraints(prefer),
+      });
+    } catch (error) {
+      if (!error || error.name !== 'OverconstrainedError') throw error;
+      // Bazı tarayıcılar ideal çözünürlük isteğini reddeder; sade istekle dene.
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+    }
     if (generation !== this._generation) {
       stream.getTracks().forEach((track) => track.stop());
       return;
     }
-    this.stream = stream;
-    const track = stream.getVideoTracks()[0];
-    this.torchSupported = Boolean(track && track.getCapabilities && track.getCapabilities().torch);
-    this.video.srcObject = stream;
-    this.video.muted = true;
-    this.video.playsInline = true;
+    const active = await this._activate(stream, generation, prefer);
+    if (!active) return;
     try {
-      await this.video.play();
+      await this.listCameras();
     } catch {
-      // otomatik oynatma engellendiyse ilk kullanıcı hareketinde başlar
+      // cihaz listesi alınamazsa kamera yine çalışır
     }
-    this.running = true;
-    this.stableFrames = 0;
-    this.quad = null;
-    this._schedule();
+  }
+
+  /**
+   * Ön ve arka kamera arasında geçiş yapar.
+   * Telefonlarda yön (facingMode: exact) ile, masaüstünde cihaz kimliğiyle dener.
+   * Başarısız olursa eski kamerayı geri açar.
+   * @returns {Promise<{ok: boolean, reason?: string, running: boolean, facing: string, torchSupported?: boolean, cameraCount?: number}>}
+   */
+  async switchCamera() {
+    if (!this.running || !this.stream) return { ok: false, reason: 'not-running', running: false, facing: this.facing };
+    const track = this.stream.getVideoTracks()[0];
+    const settings = (track && track.getSettings && track.getSettings()) || {};
+    const currentFacing =
+      settings.facingMode === 'user' || settings.facingMode === 'environment'
+        ? settings.facingMode
+        : this.facing || 'environment';
+    const currentDeviceId = settings.deviceId || this.deviceId || null;
+    const targetFacing = currentFacing === 'user' ? 'environment' : 'user';
+    let cameras = [];
+    try {
+      cameras = await this.listCameras();
+    } catch {
+      cameras = [];
+    }
+    if (cameras.length === 1) {
+      return { ok: false, reason: 'no-second-camera', running: true, facing: currentFacing };
+    }
+
+    // Telefonlarda iki kamera aynı anda açılamaz; yenisini açmadan eskisini kapat.
+    this.stop();
+    this.lastCaptureSignature = null;
+    this._captureSignatureSet = false;
+    this.lastCaptureAt = 0;
+    const generation = ++this._generation;
+
+    let stream = null;
+    let chosenFacing = targetFacing;
+    // 1) Ön/arka yönü doğrudan iste.
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: this._videoConstraints(targetFacing, null, true),
+      });
+    } catch {
+      stream = null;
+    }
+    if (generation !== this._generation) {
+      if (stream) stream.getTracks().forEach((item) => item.stop());
+      return { ok: false, reason: 'cancelled', running: this.running, facing: this.facing };
+    }
+
+    // 2) Yedek: diğer kamerayı cihaz kimliğiyle aç (masaüstü, çok kameralı cihaz).
+    if (!stream && cameras.length > 0) {
+      const other = this._pickOtherCamera(cameras, currentDeviceId, targetFacing);
+      if (other && other.deviceId) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: this._videoConstraints(null, other.deviceId),
+          });
+          chosenFacing = guessFacing(other.label) || targetFacing;
+        } catch {
+          stream = null;
+        }
+      }
+    }
+    if (generation !== this._generation) {
+      if (stream) stream.getTracks().forEach((item) => item.stop());
+      return { ok: false, reason: 'cancelled', running: this.running, facing: this.facing };
+    }
+
+    if (!stream) {
+      const restored = await this._openFallback({ facing: currentFacing, deviceId: currentDeviceId, generation });
+      return {
+        ok: false,
+        reason: restored ? 'switch-failed' : 'restore-failed',
+        running: this.running,
+        facing: this.facing,
+      };
+    }
+
+    const newTrack = stream.getVideoTracks()[0];
+    const newSettings = (newTrack && newTrack.getSettings && newTrack.getSettings()) || {};
+    const newFacing =
+      newSettings.facingMode === 'user' || newSettings.facingMode === 'environment'
+        ? newSettings.facingMode
+        : guessFacing(newTrack && newTrack.label) || chosenFacing;
+    const sameCamera =
+      Boolean(currentDeviceId && newSettings.deviceId) &&
+      newSettings.deviceId === currentDeviceId &&
+      newFacing === currentFacing;
+    if (sameCamera) {
+      stream.getTracks().forEach((item) => item.stop());
+      const restored = await this._openFallback({ facing: currentFacing, deviceId: currentDeviceId, generation });
+      return { ok: false, reason: restored ? 'no-second-camera' : 'restore-failed', running: this.running, facing: this.facing };
+    }
+
+    const active = await this._activate(stream, generation, newFacing);
+    return {
+      ok: active,
+      reason: active ? null : 'cancelled',
+      running: this.running,
+      facing: this.facing,
+      torchSupported: this.torchSupported,
+      cameraCount: cameras.length,
+    };
+  }
+
+  _pickOtherCamera(cameras, currentDeviceId, targetFacing) {
+    const others = cameras.filter((camera) => camera.deviceId && camera.deviceId !== currentDeviceId);
+    if (!others.length) return null;
+    return others.find((camera) => guessFacing(camera.label) === targetFacing) || others[0];
+  }
+
+  async _openFallback({ facing, deviceId, generation }) {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: this._videoConstraints(facing, deviceId),
+      });
+      if (generation !== this._generation) {
+        stream.getTracks().forEach((item) => item.stop());
+        return false;
+      }
+      return await this._activate(stream, generation, facing);
+    } catch {
+      return false;
+    }
   }
 
   stop() {
@@ -361,6 +670,13 @@ export class CameraGuard {
     this.stableFrames = 0;
     this.torchOn = false;
     this.torchSupported = false;
+    this.capabilities = {};
+    this._exposureAdjustable = false;
+    this._exposureValue = 0;
+    this._lastExposureAdjust = 0;
+    clearTimeout(this._focusTimer);
+    this._focusTimer = null;
+    this.deviceId = null;
     // lastCaptureSignature korunur: stüdyodan dönüşte aynı sayfa tekrar çekilmesin.
   }
 
@@ -503,6 +819,8 @@ export class CameraGuard {
       this.autoCapture &&
       this.lastCaptureSignature != null &&
       signatureDistance(this.lastCaptureSignature, signature) < this.samePageThreshold;
+
+    this._maybeAdjustExposure(brightness, now);
 
     if (brightness < cfg.minBrightness) {
       hint = 'too-dark';

@@ -384,6 +384,63 @@ export function buildZip(entries) {
   return output;
 }
 
+/**
+ * Basit ZIP okuyucu: yalnızca sıkıştırmasız (stored) girdileri destekler.
+ * tFlat yedekleri bu biçimde üretilir. Dönüş: [{ name, data: Uint8Array }].
+ */
+export function readZipEntries(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (bytes.length < 22) throw new Error('ZIP dosyası okunamadı');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const decoder = new TextDecoder();
+  let eocd = -1;
+  const searchFrom = Math.max(0, bytes.length - 65557);
+  for (let i = bytes.length - 22; i >= searchFrom; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error('ZIP dosyası okunamadı');
+  const total = view.getUint16(eocd + 10, true);
+  const centralOffset = view.getUint32(eocd + 16, true);
+  const entries = [];
+  let ptr = centralOffset;
+  for (let index = 0; index < total; index++) {
+    if (ptr + 46 > bytes.length || view.getUint32(ptr, true) !== 0x02014b50) {
+      throw new Error('ZIP dizini bozuk');
+    }
+    const method = view.getUint16(ptr + 10, true);
+    const crc = view.getUint32(ptr + 16, true);
+    const compressedSize = view.getUint32(ptr + 20, true);
+    const nameLen = view.getUint16(ptr + 28, true);
+    const extraLen = view.getUint16(ptr + 30, true);
+    const commentLen = view.getUint16(ptr + 32, true);
+    const localOffset = view.getUint32(ptr + 42, true);
+    if (method !== 0) throw new Error('Bu ZIP sıkıştırılmış; tFlat yedeği bekleniyor');
+    const name = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+    if (localOffset + 30 > bytes.length || view.getUint32(localOffset, true) !== 0x04034b50) {
+      throw new Error('ZIP girdisi bozuk');
+    }
+    const localNameLen = view.getUint16(localOffset + 26, true);
+    const localExtraLen = view.getUint16(localOffset + 28, true);
+    const start = localOffset + 30 + localNameLen + localExtraLen;
+    if (start + compressedSize > bytes.length) throw new Error('ZIP girdisi eksik');
+    const data = bytes.slice(start, start + compressedSize);
+    if (crc32(data) !== crc) throw new Error(`Yedek girdisi bozuk: ${name}`);
+    entries.push({ name, data });
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+async function blobToBytes(blob) {
+  if (!blob) return null;
+  if (blob instanceof Uint8Array) return blob;
+  if (typeof blob.arrayBuffer === 'function') return new Uint8Array(await blob.arrayBuffer());
+  return null;
+}
+
 function escapeXml(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -726,6 +783,36 @@ export class VaultStore {
   }
 
   /**
+   * Sayfanın görüntüsünü (ve küçük resmini) değiştirir. İşaretleme sonrası
+   * düzleştirilmiş görüntüyü kalıcı hale getirmek için kullanılır; kitap
+   * kapağı bu sayfaysa kapak da güncellenir.
+   */
+  async updatePageImage(pageId, data = {}) {
+    if (!data.image) throw new Error('Yeni görüntü gerekli');
+    const tx = this.db.transaction(['pages', 'books'], 'readwrite');
+    const pageStore = tx.objectStore('pages');
+    const bookStore = tx.objectStore('books');
+    const page = await requestToPromise(pageStore.get(pageId));
+    if (!page) throw new Error('Sayfa bulunamadı');
+    page.image = data.image;
+    if (data.thumb) page.thumb = data.thumb;
+    if (Number.isFinite(data.width) && data.width > 0) page.width = data.width;
+    if (Number.isFinite(data.height) && data.height > 0) page.height = data.height;
+    pageStore.put(page);
+    const book = await requestToPromise(bookStore.get(page.bookId));
+    if (book) {
+      if (!book.cover || book.coverPageId === pageId) {
+        book.cover = page.thumb || page.image || book.cover;
+        book.coverPageId = pageId;
+      }
+      book.updatedAt = Date.now();
+      bookStore.put(book);
+    }
+    await transactionDone(tx);
+    return page;
+  }
+
+  /**
    * Seçilen sayfaları yeni bir kitapta derler. Sayfalar kaynak kitapta kalır;
    * görüntü, küçük resim, sayfa numarası ve metin katmanı kopyalanır, ardından
    * algılanan sayfa numaralarına göre otomatik sıralanır.
@@ -822,6 +909,202 @@ export class VaultStore {
     const books = await this.listBooks();
     const pages = books.reduce((acc, book) => acc + (book.pageCount || 0), 0);
     return { books: books.length, pages };
+  }
+
+  /**
+   * Tüm kütüphanenin (kitaplar, sayfalar, görüntüler, metin katmanı) ZIP yedeğini üretir.
+   * Biçim: manifest.json + covers/ + pages/ + thumbs/. Sıkıştırmasız, tamamen cihazda.
+   */
+  async exportBackup() {
+    const [books, pages, ocrRecords] = await Promise.all([
+      this.listBooks(),
+      this.listAllPages(),
+      this._getAllOcr(null),
+    ]);
+    const entries = [];
+    const manifest = {
+      app: 'tFlat',
+      format: 'tflat-backup',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      books: [],
+      pages: [],
+      ocr: ocrRecords,
+    };
+    for (const book of books) {
+      const { cover, ...rest } = book;
+      let coverPath = null;
+      if (cover) {
+        const bytes = await blobToBytes(cover);
+        if (bytes) {
+          coverPath = `covers/${book.id}.jpg`;
+          entries.push({ name: coverPath, data: bytes });
+        }
+      }
+      manifest.books.push({ ...rest, coverPath });
+    }
+    for (const page of pages) {
+      const { image, thumb, ...rest } = page;
+      const imagePath = image ? `pages/${page.id}.jpg` : null;
+      const thumbPath = thumb ? `thumbs/${page.id}.jpg` : null;
+      if (imagePath) {
+        const bytes = await blobToBytes(image);
+        if (bytes) entries.push({ name: imagePath, data: bytes });
+        else {
+          manifest.pages.push({ ...rest, imagePath: null, thumbPath: null });
+          continue;
+        }
+      }
+      if (thumbPath) {
+        const bytes = await blobToBytes(thumb);
+        if (bytes) entries.push({ name: thumbPath, data: bytes });
+      }
+      manifest.pages.push({ ...rest, imagePath, thumbPath });
+    }
+    entries.unshift({ name: 'manifest.json', data: encoder.encode(JSON.stringify(manifest)) });
+    return new Blob([buildZip(entries)], { type: 'application/zip' });
+  }
+
+  /**
+   * ZIP yedeğini geri yükler. Kütüphanede aynı kimlikle var olan kitaplar atlanır;
+   * yeni kitaplar, sayfaları ve metin katmanlarıyla birlikte eklenir.
+   * @returns {Promise<{books: number, pages: number, ocr: number, skippedBooks: number}>}
+   */
+  async importBackup(input) {
+    let bytes;
+    if (input instanceof Uint8Array) bytes = input;
+    else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+    else if (input && typeof input.arrayBuffer === 'function') bytes = new Uint8Array(await input.arrayBuffer());
+    else throw new Error('Yedek dosyası okunamadı');
+
+    const entries = readZipEntries(bytes);
+    const byName = new Map(entries.map((entry) => [entry.name, entry.data]));
+    const manifestBytes = byName.get('manifest.json');
+    if (!manifestBytes) throw new Error('Bu bir tFlat yedek dosyası değil');
+    let manifest;
+    try {
+      manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
+    } catch {
+      throw new Error('Yedek içeriği okunamadı');
+    }
+    if (
+      !manifest ||
+      manifest.app !== 'tFlat' ||
+      manifest.format !== 'tflat-backup' ||
+      !Array.isArray(manifest.books) ||
+      !Array.isArray(manifest.pages)
+    ) {
+      throw new Error('Bu bir tFlat yedek dosyası değil');
+    }
+    if (Number(manifest.version) > 1) throw new Error('Yedek daha yeni bir sürümden; uygulamayı güncelleyin');
+
+    const now = Date.now();
+    const existingIds = new Set((await this.listBooks()).map((book) => book.id));
+    const importedBooks = [];
+    const bookById = new Map();
+    let skippedBooks = 0;
+    for (const raw of manifest.books) {
+      if (!raw || typeof raw.id !== 'string' || !raw.id) continue;
+      if (existingIds.has(raw.id)) {
+        skippedBooks++;
+        continue;
+      }
+      const mode = raw.mode === 'book' ? 'book' : 'document';
+      const coverBytes = typeof raw.coverPath === 'string' ? byName.get(raw.coverPath) : null;
+      const book = {
+        id: raw.id,
+        title: String(raw.title || '').trim() || (mode === 'book' ? 'Kitap' : 'Belge'),
+        mode,
+        pageCount: 0,
+        cover: coverBytes ? new Blob([coverBytes], { type: 'image/jpeg' }) : null,
+        coverPageId: typeof raw.coverPageId === 'string' ? raw.coverPageId : null,
+        createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,
+        updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : now,
+        language: typeof raw.language === 'string' ? raw.language : 'tr',
+      };
+      importedBooks.push(book);
+      bookById.set(book.id, book);
+    }
+
+    const pagesToPut = [];
+    const pageById = new Map();
+    for (const raw of manifest.pages) {
+      if (!raw || typeof raw.id !== 'string' || typeof raw.bookId !== 'string') continue;
+      const book = bookById.get(raw.bookId);
+      if (!book || pageById.has(raw.id)) continue;
+      const imageBytes = typeof raw.imagePath === 'string' ? byName.get(raw.imagePath) : null;
+      if (!imageBytes) continue;
+      const thumbBytes = typeof raw.thumbPath === 'string' ? byName.get(raw.thumbPath) : null;
+      const page = {
+        id: raw.id,
+        bookId: raw.bookId,
+        order: Number.isFinite(raw.order) ? raw.order : 0,
+        pageNumber: Number.isFinite(raw.pageNumber) ? raw.pageNumber : null,
+        width: Number(raw.width) || 0,
+        height: Number(raw.height) || 0,
+        image: new Blob([imageBytes], { type: 'image/jpeg' }),
+        thumb: thumbBytes ? new Blob([thumbBytes], { type: 'image/jpeg' }) : null,
+        mode: raw.mode === 'book' ? 'book' : book.mode,
+        createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,
+      };
+      pagesToPut.push(page);
+      pageById.set(page.id, page);
+    }
+
+    // Her kitabın sayfalarını sıraya diz ve sayacı/kapağı tutarlı hale getir.
+    const pagesByBook = new Map();
+    for (const page of pagesToPut) {
+      if (!pagesByBook.has(page.bookId)) pagesByBook.set(page.bookId, []);
+      pagesByBook.get(page.bookId).push(page);
+    }
+    for (const book of importedBooks) {
+      const list = pagesByBook.get(book.id) || [];
+      list.sort((a, b) => a.order - b.order || a.createdAt - b.createdAt);
+      list.forEach((page, index) => {
+        page.order = index;
+      });
+      book.pageCount = list.length;
+      const coverPage = list.find((page) => page.id === book.coverPageId) || list.find((page) => page.thumb) || list[0] || null;
+      if (coverPage) {
+        if (!book.cover) book.cover = coverPage.thumb || coverPage.image;
+        if (!book.coverPageId || !list.some((page) => page.id === book.coverPageId)) book.coverPageId = coverPage.id;
+      } else {
+        book.cover = null;
+        book.coverPageId = null;
+      }
+    }
+
+    const ocrToPut = [];
+    for (const raw of Array.isArray(manifest.ocr) ? manifest.ocr : []) {
+      if (!raw || typeof raw.pageId !== 'string') continue;
+      const page = pageById.get(raw.pageId);
+      if (!page) continue;
+      ocrToPut.push({
+        pageId: raw.pageId,
+        bookId: page.bookId,
+        text: String(raw.text ?? ''),
+        words: normalizeWordEntries(raw.words),
+        status: raw.status || 'ok',
+        engine: raw.engine || 'unknown',
+        updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : now,
+      });
+    }
+
+    const tx = this.db.transaction(['books', 'pages', 'ocr'], 'readwrite');
+    const bookStore = tx.objectStore('books');
+    const pageStore = tx.objectStore('pages');
+    const ocrStore = tx.objectStore('ocr');
+    for (const book of importedBooks) bookStore.put(book);
+    for (const page of pagesToPut) pageStore.put(page);
+    for (const record of ocrToPut) ocrStore.put(record);
+    await transactionDone(tx);
+
+    return {
+      books: importedBooks.length,
+      pages: pagesToPut.length,
+      ocr: ocrToPut.length,
+      skippedBooks,
+    };
   }
 
   async _loadBundle(bookId) {

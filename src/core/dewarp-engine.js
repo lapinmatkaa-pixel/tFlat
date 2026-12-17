@@ -835,6 +835,109 @@ export function deskew(imageData, options = {}) {
 }
 
 /**
+ * İki sayfalık açılımın ortasındaki cilt oluğunu arar.
+ * Dikey parlaklık profilinde orta bölgede, sayfa zemininden belirgin biçimde
+ * koyu ve dar bir vadi bulur. Dönüş: oluğun normalize x konumu (0..1); açılım
+ * değilse null.
+ */
+export function detectGutter(imageData) {
+  const { data, width, height } = imageData || {};
+  if (!data || width < 320 || height < 200) return null;
+  const yStart = Math.floor(height * 0.14);
+  const yEnd = Math.ceil(height * 0.86);
+  const yStep = Math.max(1, Math.floor((yEnd - yStart) / 120));
+  const cols = new Float32Array(width);
+  for (let x = 0; x < width; x++) {
+    let sum = 0;
+    let count = 0;
+    for (let y = yStart; y < yEnd; y += yStep) {
+      const p = (y * width + x) * 4;
+      sum += data[p] * 0.299 + data[p + 1] * 0.587 + data[p + 2] * 0.114;
+      count++;
+    }
+    cols[x] = count ? sum / count : 0;
+  }
+  // Hafif yatay yumuşatma: tek piksel gürültüsü oluğu bölmesin.
+  const smooth = new Float32Array(width);
+  const radius = Math.max(1, Math.round(width * 0.003));
+  let windowSum = 0;
+  for (let x = 0; x <= radius && x < width; x++) windowSum += cols[x];
+  for (let x = 0; x < width; x++) {
+    const lo = Math.max(0, x - radius);
+    const hi = Math.min(width - 1, x + radius);
+    smooth[x] = windowSum / (hi - lo + 1);
+    const outgoing = x - radius;
+    const incoming = x + radius + 1;
+    if (incoming < width) windowSum += cols[incoming];
+    if (outgoing >= 0) windowSum -= cols[outgoing];
+  }
+  const band = (from, to) => {
+    const a = Math.max(0, Math.floor(width * from));
+    const b = Math.min(width, Math.ceil(width * to));
+    let sum = 0;
+    for (let x = a; x < b; x++) sum += smooth[x];
+    return b > a ? sum / (b - a) : 0;
+  };
+  const leftLevel = band(0.1, 0.3);
+  const rightLevel = band(0.7, 0.9);
+  const pageLevel = Math.min(leftLevel, rightLevel);
+  if (pageLevel < 60) return null;
+
+  const start = Math.floor(width * 0.36);
+  const end = Math.ceil(width * 0.64);
+  let minX = -1;
+  let minValue = Infinity;
+  for (let x = start; x < end; x++) {
+    if (smooth[x] < minValue) {
+      minValue = smooth[x];
+      minX = x;
+    }
+  }
+  if (minX < 0) return null;
+  const depth = pageLevel - minValue;
+  if (depth < 26 || depth < pageLevel * 0.16) return null;
+
+  // Oluk gölgesi dar olmalı; geniş koyu alan sayfa değil zemindir.
+  const valleyLevel = pageLevel - depth * 0.45;
+  let left = minX;
+  let right = minX;
+  while (left > 0 && smooth[left - 1] < valleyLevel) left--;
+  while (right < width - 1 && smooth[right + 1] < valleyLevel) right++;
+  if ((right - left + 1) / width > 0.16) return null;
+
+  // Oluğun iki yanı da sayfa zeminine yakın olmalı (tek taraflı koyu bölge açılım değildir).
+  const leftEdge = left / width;
+  const rightEdge = (right + 1) / width;
+  const nearLeft = band(Math.max(0, leftEdge - 0.06), Math.max(0, leftEdge - 0.015));
+  const nearRight = band(Math.min(1, rightEdge + 0.015), Math.min(1, rightEdge + 0.06));
+  if (nearLeft < pageLevel * 0.62 || nearRight < pageLevel * 0.62) return null;
+
+  return (leftEdge + rightEdge) / 2;
+}
+
+/**
+ * Görüntüyü cilt oluğundan iki sayfaya böler; oluk çevresindeki ince gölge
+ * payını atar. Dönüş: [sol, sağ] {data, width, height}.
+ */
+export function splitSpread(imageData, gutterX) {
+  const { data, width, height } = imageData;
+  const split = clamp(Math.round(width * gutterX), 0, width);
+  const inset = Math.max(2, Math.round(width * 0.005));
+  const leftWidth = clamp(split - inset, 1, width - 1);
+  const rightStart = clamp(split + inset, 1, width - 1);
+  const rightWidth = Math.max(1, width - rightStart);
+  const crop = (x0, partWidth) => {
+    const out = new Uint8ClampedArray(partWidth * height * 4);
+    for (let y = 0; y < height; y++) {
+      const sourceStart = (y * width + x0) * 4;
+      out.set(data.subarray(sourceStart, sourceStart + partWidth * 4), y * partWidth * 4);
+    }
+    return { data: out, width: partWidth, height };
+  };
+  return [crop(0, leftWidth), crop(rightStart, rightWidth)];
+}
+
+/**
  * Tam tarama hattı: perspektif → (kitap modunda) eğri düzleştirme → gölge temizleme.
  * @param {object} imageData {data,width,height}
  * @param {object} options corners (normalize), mode ('book'|'document'), shadow, flatten
