@@ -4,7 +4,7 @@
  * Kullanıcı verisi (IndexedDB) burada değil, cihazda kalıcı olarak saklanır.
  */
 
-const VERSION = 'tflat-v3';
+const VERSION = 'tflat-v6';
 const APP_SHELL = [
   './',
   './index.html',
@@ -18,6 +18,8 @@ const APP_SHELL = [
   './src/core/dewarp-engine.js',
   './src/core/ocr-indexer.js',
   './src/core/vault-store.js',
+  './src/core/pdf-exporter.js',
+  './src/core/annotator.js',
   './src/ui/studio.js',
 ];
 

@@ -23,6 +23,7 @@
     <video id="camera" class="camera" playsinline muted autoplay></video>
     <canvas id="overlay" class="overlay" aria-hidden="true"></canvas>
     <div class="vignette" aria-hidden="true"></div>
+    <div id="focus-ring" class="focus-ring" aria-hidden="true"></div>
 
     <header class="topbar">
       <button type="button" id="library-btn" class="top-chip" aria-label="Kütüphaneyi aç">
@@ -35,12 +36,21 @@
         <button type="button" class="mode-btn" data-mode="document" aria-pressed="false">Belge</button>
       </div>
 
-      <button type="button" id="flash-btn" class="top-chip flash-chip" aria-pressed="false" aria-label="Flaş">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M13 2 4.5 13.5H11L10 22l8.5-11.5H12L13 2Z"/>
-        </svg>
-        <span>Flaş</span>
-      </button>
+      <div class="top-actions" role="group" aria-label="Kamera kontrolleri">
+        <button type="button" id="flash-btn" class="icon-chip" aria-pressed="false" aria-label="Flaş" title="Flaş">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 2 4.5 13.5H11L10 22l8.5-11.5H12L13 2Z"/>
+          </svg>
+        </button>
+        <button type="button" id="swap-camera" class="icon-chip" aria-label="Ön kameraya geç" title="Ön kameraya geç">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/>
+            <path d="M4 4v4h4"/>
+            <path d="M4 13a8 8 0 0 0 14.3 4.9L20 16"/>
+            <path d="M20 20v-4h-4"/>
+          </svg>
+        </button>
+      </div>
     </header>
 
     <footer class="bottombar">

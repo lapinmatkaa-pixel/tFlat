@@ -5,7 +5,7 @@
  */
 
 import { CameraGuard, QUALITY_HINTS } from './core/camera-guard.js';
-import { process as dewarpProcess } from './core/dewarp-engine.js';
+import { detectGutter, process as dewarpProcess, splitSpread } from './core/dewarp-engine.js';
 import { createOcrIndexer } from './core/ocr-indexer.js';
 import { VaultStore } from './core/vault-store.js';
 import { createStudio } from './ui/studio.js';
@@ -23,6 +23,8 @@ const permission = document.getElementById('permission');
 const permissionTitle = document.getElementById('permission-title');
 const permissionText = document.getElementById('permission-text');
 const retryCamera = document.getElementById('retry-camera');
+const swapCamera = document.getElementById('swap-camera');
+const focusRing = document.getElementById('focus-ring');
 const studioRoot = document.getElementById('studio');
 
 const MODE_STORAGE_KEY = 'tflat.mode';
@@ -32,6 +34,7 @@ const state = {
   mode: localStorage.getItem(MODE_STORAGE_KEY) === 'document' ? 'document' : 'book',
   torch: false,
   busy: false,
+  switching: false,
   activeBooks: loadActiveBooks(),
   hintOverrideUntil: 0,
   lastQuality: null,
@@ -237,6 +240,61 @@ function hidePermissionError() {
   permission.hidden = true;
 }
 
+async function refreshSwapButton() {
+  if (!swapCamera) return;
+  if (!guard) {
+    swapCamera.hidden = true;
+    return;
+  }
+  let cameras = [];
+  try {
+    cameras = await guard.listCameras();
+  } catch {
+    cameras = [];
+  }
+  // Tek kamera kesin olarak biliniyorsa düğmeyi gizle.
+  swapCamera.hidden = cameras.length === 1;
+  swapCamera.dataset.facing = guard.facing;
+  const label = guard.facing === 'user' ? 'Arka kameraya geç' : 'Ön kameraya geç';
+  swapCamera.setAttribute('aria-label', label);
+  swapCamera.title = label;
+}
+
+async function switchCamera() {
+  if (!guard || state.switching) return;
+  if (!guard.running) {
+    await startCamera();
+    return;
+  }
+  state.switching = true;
+  swapCamera.disabled = true;
+  state.lastQuad = null;
+  state.lastQuality = null;
+  drawQuad(null);
+  try {
+    const result = await guard.switchCamera();
+    if (result && result.ok) {
+      state.torch = false;
+      flashButton.setAttribute('aria-pressed', 'false');
+      flashButton.classList.remove('active');
+      showHint(guard.facing === 'user' ? 'Ön kamera' : 'Arka kamera', 1400);
+    } else {
+      const reason = result && result.reason;
+      if (reason === 'no-second-camera') showHint('Bu cihazda ikinci kamera yok', 1600);
+      else if (reason !== 'cancelled') showHint('Kamera değiştirilemedi', 1600);
+      if (!guard.running) await startCamera();
+    }
+  } catch (error) {
+    handleCameraError(error);
+    showHint('Kamera değiştirilemedi', 1600);
+    if (!guard.running) await startCamera();
+  } finally {
+    state.switching = false;
+    swapCamera.disabled = false;
+    await refreshSwapButton();
+  }
+}
+
 async function startCamera() {
   if (!guard) {
     guard = new CameraGuard(video, {
@@ -251,11 +309,14 @@ async function startCamera() {
     await guard.start();
     hidePermissionError();
     shutter.disabled = false;
+    swapCamera.disabled = false;
+    await refreshSwapButton();
     if (!state.busy) showHint(QUALITY_HINTS.idle, 0);
   } catch (error) {
     handleCameraError(error);
     showPermissionError(error);
     shutter.disabled = true;
+    swapCamera.disabled = true;
   }
 }
 
@@ -329,6 +390,43 @@ async function resolveActiveBook() {
   return book.id;
 }
 
+async function processPage(sourceImage, corners, bookId) {
+  const result = dewarpProcess(sourceImage, { corners, mode: state.mode });
+  const canvas = imageDataToCanvas(result.imageData);
+
+  let ocrResult = { status: 'unavailable', engine: 'none', text: '', words: [], pageNumber: null };
+  try {
+    ocrResult = await indexer.recognizePage({
+      canvas,
+      width: result.width,
+      height: result.height,
+      mode: state.mode,
+    });
+  } catch (error) {
+    console.warn('OCR çalıştırılamadı', error);
+  }
+
+  const thumb = await makeThumb(canvas, 260);
+  const imageBlob = await canvasToBlob(canvas, 'image/jpeg', 0.9);
+  const page = await vault.addPage(bookId, {
+    width: result.width,
+    height: result.height,
+    image: imageBlob,
+    thumb,
+    mode: state.mode,
+    pageNumber: ocrResult.pageNumber ? ocrResult.pageNumber.number : null,
+  });
+  if (ocrResult.status === 'ok' && (ocrResult.text || ocrResult.pageNumber)) {
+    await vault.setPageOcr(page.id, {
+      text: ocrResult.text,
+      words: ocrResult.words,
+      status: 'ok',
+      engine: ocrResult.engine,
+    });
+  }
+  return page;
+}
+
 async function capture(source = 'manual', overrideCorners = null) {
   if (state.busy || !guard || (studio && studio.isOpen())) return;
   state.busy = true;
@@ -339,47 +437,31 @@ async function capture(source = 'manual', overrideCorners = null) {
   let succeeded = false;
   try {
     const frame = guard.captureFrame();
-    const corners = overrideCorners || frame.corners || (state.lastQuality && state.lastQuality.quad) || null;
-    const result = dewarpProcess(frame.imageData, { corners, mode: state.mode });
-    const canvas = imageDataToCanvas(result.imageData);
-
-    let ocrResult = { status: 'unavailable', engine: 'none', text: '', words: [], pageNumber: null };
-    try {
-      ocrResult = await indexer.recognizePage({
-        canvas,
-        width: result.width,
-        height: result.height,
-        mode: state.mode,
-      });
-    } catch (error) {
-      console.warn('OCR çalıştırılamadı', error);
-    }
-
-    const thumb = await makeThumb(canvas, 260);
-    const imageBlob = await canvasToBlob(canvas, 'image/jpeg', 0.9);
     const bookId = await resolveActiveBook();
-    const page = await vault.addPage(bookId, {
-      width: result.width,
-      height: result.height,
-      image: imageBlob,
-      thumb,
-      mode: state.mode,
-      pageNumber: ocrResult.pageNumber ? ocrResult.pageNumber.number : null,
-    });
-    if (ocrResult.status === 'ok' && (ocrResult.text || ocrResult.pageNumber)) {
-      await vault.setPageOcr(page.id, {
-        text: ocrResult.text,
-        words: ocrResult.words,
-        status: 'ok',
-        engine: ocrResult.engine,
-      });
+    // Kitap modunda iki sayfalık açılım algılanırsa oluğu ortadan böl, iki sayfa kaydet.
+    const gutter = state.mode === 'book' ? detectGutter(frame.imageData) : null;
+    let savedPages = 0;
+    let lastPageId = null;
+    if (gutter != null) {
+      const halves = splitSpread(frame.imageData, gutter);
+      for (const half of halves) {
+        const page = await processPage(half, null, bookId);
+        lastPageId = page.id;
+        savedPages++;
+      }
+    } else {
+      const corners = overrideCorners || frame.corners || (state.lastQuality && state.lastQuality.quad) || null;
+      const page = await processPage(frame.imageData, corners, bookId);
+      lastPageId = page.id;
+      savedPages = 1;
     }
     // Algılanan sayfa numaralarına göre otomatik sırala.
     await vault.sortPages(bookId);
     await refreshCounter();
     succeeded = true;
-    showHint(QUALITY_HINTS.saved, 1300);
-    return { pageId: page.id, bookId, source };
+    if (savedPages > 1) showHint('Çift sayfa ayrıldı — 2 sayfa kaydedildi ✓', 1500);
+    else showHint(QUALITY_HINTS.saved, 1300);
+    return { pageId: lastPageId, bookId, source, pages: savedPages };
   } catch (error) {
     console.warn('Çekim başarısız', error);
     showHint(QUALITY_HINTS.failed, 1600);
@@ -435,12 +517,49 @@ async function handleBookActivated(bookId) {
 // Olay bağlantıları
 // ---------------------------------------------------------------------------
 
+function showFocusRing(clientX, clientY) {
+  if (!focusRing) return;
+  const rect = viewfinder.getBoundingClientRect();
+  focusRing.style.left = `${clientX - rect.left}px`;
+  focusRing.style.top = `${clientY - rect.top}px`;
+  focusRing.classList.remove('show');
+  void focusRing.offsetWidth;
+  focusRing.classList.add('show');
+}
+
+async function handleTapFocus(event) {
+  if (!guard || !guard.running || !video.videoWidth || !video.videoHeight) return;
+  const rect = video.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  // object-fit: cover eşlemesi: dokunulan noktayı kamera karesinin içine çevir.
+  const scale = Math.max(rect.width / video.videoWidth, rect.height / video.videoHeight);
+  const drawWidth = video.videoWidth * scale;
+  const drawHeight = video.videoHeight * scale;
+  const offsetX = (rect.width - drawWidth) / 2;
+  const offsetY = (rect.height - drawHeight) / 2;
+  const x = Math.min(1, Math.max(0, (event.clientX - rect.left - offsetX) / drawWidth));
+  const y = Math.min(1, Math.max(0, (event.clientY - rect.top - offsetY) / drawHeight));
+  showFocusRing(event.clientX, event.clientY);
+  let result = { ok: false, reason: 'failed' };
+  try {
+    result = await guard.focusAt(x, y);
+  } catch {
+    // yoksay
+  }
+  if (result && result.ok) showHint('Odaklandı', 1100);
+  else if (result && result.reason === 'unsupported') showHint('Bu cihazda dokunarak odaklama yok', 1400);
+  else if (result && result.reason === 'failed') showHint('Odaklanamadı', 1200);
+}
+
 function bindViewfinder() {
   for (const button of modeButtons) {
     button.addEventListener('click', () => setMode(button.dataset.mode));
   }
 
   libraryButton.addEventListener('click', () => openStudio());
+
+  swapCamera.addEventListener('click', () => switchCamera());
+  video.addEventListener('click', (event) => handleTapFocus(event));
 
   flashButton.addEventListener('click', async () => {
     if (!guard || !guard.running) {
@@ -477,10 +596,15 @@ function bindViewfinder() {
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && guard && guard.running) {
-      // arka plandan dönünce otomatik çekim sayacını sıfırla
-      guard.stableFrames = 0;
+    if (document.hidden || !guard || !guard.running) return;
+    const track = guard.stream && guard.stream.getVideoTracks()[0];
+    if (track && track.readyState === 'ended') {
+      // Arka planda kapanan kamera akışını geri aç.
+      startCamera();
+      return;
     }
+    // arka plandan dönünce otomatik çekim sayacını sıfırla
+    guard.stableFrames = 0;
   });
 }
 

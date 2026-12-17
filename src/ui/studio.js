@@ -1,13 +1,39 @@
 /**
  * studio.js — Kütüphane / Okuyucu Stüdyosu.
  * Tek ekranın üzerine açılan katman: kitaplar → sayfalar → okuyucu.
- * Okuyucu eylemleri: Kopyala, Çeviri, TTS, Aranabilir PDF / EPUB dışa aktarma.
+ * Okuyucu eylemleri: Kopyala, Çeviri, TTS, Aranabilir PDF / EPUB dışa aktarma,
+ * isteğe bağlı işaretleme (vurgulama, karartma, serbest çizim / imza).
+ * Kütüphane araçları: görsellerden PDF oluşturma, sayfaları kitaba derleme.
  */
 
 import { detectPageNumber } from '../core/ocr-indexer.js';
+import { ANNOTATION_TOOLS, createAnnotator } from '../core/annotator.js';
+import {
+  COMPRESSION_LEVELS,
+  buildPdfFromItems,
+  createThumbnail,
+  formatFileSize,
+  isSupportedImage,
+  mergeImages,
+  suggestPdfFilename,
+  splitImageBlob,
+} from '../core/pdf-exporter.js';
 
 const TRASH_ICON =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2m-8 0 1 12a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2l1-12"/></svg>';
+
+const LIBRARY_PDF_BUTTON =
+  '<button type="button" class="tool-btn" data-action="open-pdf" title="Görsellerden PDF oluştur" aria-label="Görsellerden PDF oluştur">PDF</button>';
+
+const LIBRARY_BACKUP_BUTTON =
+  '<button type="button" class="tool-btn" data-action="open-backup" title="Kütüphaneyi ZIP olarak yedekle veya geri yükle" aria-label="Yedekleme">Yedek</button>';
+
+const READER_FILTERS = {
+  original: { label: 'Orijinal', css: 'none' },
+  bright: { label: 'Parlak', css: 'brightness(1.12) contrast(1.08)' },
+  contrast: { label: 'Net', css: 'contrast(1.38) brightness(1.06)' },
+  bw: { label: 'Siyah-beyaz', css: 'grayscale(1) contrast(1.35) brightness(1.06)' },
+};
 
 const TR_LETTERS = /[ğĞşıİöÖçÇüÜ]/g;
 const TR_WORDS = new Set([
@@ -134,6 +160,18 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
     compileBooks: [],
     compilePages: [],
     compileSelection: new Set(),
+    bulkMode: false,
+    bulkIds: [],
+    bulkTotal: 0,
+    selectedBooks: new Set(),
+    readerFilter: 'original',
+    pdfItems: [],
+    pdfCompression: 'balanced',
+    pdfScannedCount: 0,
+    pdfSeq: 0,
+    annotating: false,
+    annotateTool: 'highlight',
+    annotator: null,
     speaking: false,
     busy: false,
     renderToken: 0,
@@ -155,6 +193,16 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
   function revokeUrls() {
     for (const url of state.urls) URL.revokeObjectURL(url);
     state.urls = [];
+  }
+
+  function stopAnnotating() {
+    if (!state.annotator) return;
+    try {
+      state.annotator.destroy();
+    } catch {
+      // yoksay
+    }
+    state.annotator = null;
   }
 
   function toast(message) {
@@ -356,6 +404,8 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
     stopSpeech();
     clearTimeout(state.saveTimer);
     queueSaveText();
+    stopAnnotating();
+    state.annotating = false;
     revokeUrls();
     state.open = false;
     els.toast.hidden = true;
@@ -376,6 +426,9 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
 
   function resetToLibrary({ silent = false } = {}) {
     stopSpeech();
+    stopAnnotating();
+    state.annotating = false;
+    state.pdfItems = [];
     revokeUrls();
     state.renderToken++;
     state.level = 'library';
@@ -385,6 +438,10 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
     state.pages = [];
     state.pageOcr = null;
     state.query = '';
+    state.bulkMode = false;
+    state.bulkIds = [];
+    state.bulkTotal = 0;
+    state.selectedBooks = new Set();
     state.compileSelection = new Set();
     state.compilePages = [];
     state.compileBooks = [];
@@ -400,6 +457,9 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
 
   async function goBook(bookId) {
     stopSpeech();
+    stopAnnotating();
+    state.annotating = false;
+    state.pdfItems = [];
     await flushText();
     revokeUrls();
     const token = ++state.renderToken;
@@ -423,6 +483,8 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
 
   async function goPage(pageId) {
     stopSpeech();
+    stopAnnotating();
+    state.annotating = false;
     clearTimeout(state.saveTimer);
     revokeUrls();
     const token = ++state.renderToken;
@@ -495,6 +557,8 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
   function back() {
     if (state.level === 'page') {
       queueSaveText();
+      stopAnnotating();
+      state.annotating = false;
       revokeUrls();
       state.level = 'book';
       state.pageId = null;
@@ -502,7 +566,7 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
       state.renderToken++;
       stopSpeech();
       refreshBookView();
-    } else if (state.level === 'compile') {
+    } else if (state.level === 'compile' || state.level === 'pdf' || state.level === 'backup') {
       goLibrary();
     } else if (state.level === 'book') {
       goLibrary();
@@ -515,6 +579,22 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
   // Görünüm: Kütüphane
   // -------------------------------------------------------------------------
 
+  function updateBulkToolbar() {
+    const count = state.selectedBooks.size;
+    const label = els.body.querySelector('.library-count-label');
+    if (label && state.bulkMode) {
+      label.textContent = `Toplu düzenleme · ${count ? `${count} seçili` : 'kitap seçin'}`;
+    }
+    const toggleAll = els.body.querySelector('[data-action="bulk-toggle-all"]');
+    if (toggleAll) toggleAll.textContent = count > 0 && count === state.bulkTotal ? 'Seçimi kaldır' : 'Tümünü seç';
+    for (const button of els.body.querySelectorAll('[data-action="bulk-mode"]')) button.disabled = count === 0;
+    const del = els.body.querySelector('[data-action="bulk-delete"]');
+    if (del) {
+      del.disabled = count === 0;
+      del.textContent = `Sil (${count})`;
+    }
+  }
+
   async function renderLibrary() {
     stopSpeech();
     revokeUrls();
@@ -524,11 +604,11 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
     state.book = null;
     state.pages = [];
     state.pageOcr = null;
-    setHeader({ backLabel: '‹ Vizör', title: 'Kütüphane', tools: '' });
-    els.searchWrap.hidden = false;
     els.search.placeholder = 'Kitaplarda ara…';
     const token = ++state.renderToken;
-    if (state.query.trim().length >= 2) {
+    if (!state.bulkMode && state.query.trim().length >= 2) {
+      setHeader({ backLabel: '‹ Vizör', title: 'Kütüphane', tools: LIBRARY_PDF_BUTTON + LIBRARY_BACKUP_BUTTON });
+      els.searchWrap.hidden = false;
       await performSearch(token);
       return;
     }
@@ -540,12 +620,20 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
     }
     if (token !== state.renderToken) return;
     revokeUrls();
+    // Silinen kitaplar seçimden düşsün.
+    if (state.selectedBooks.size) {
+      const ids = new Set(books.map((book) => book.id));
+      for (const id of [...state.selectedBooks]) if (!ids.has(id)) state.selectedBooks.delete(id);
+    }
     if (!books.length) {
+      state.bulkMode = false;
+      setHeader({ backLabel: '‹ Vizör', title: 'Kütüphane', tools: LIBRARY_PDF_BUTTON + LIBRARY_BACKUP_BUTTON });
+      els.searchWrap.hidden = false;
       els.body.innerHTML =
         '<div class="empty">' +
         '<span class="empty-mark" aria-hidden="true">＋</span>' +
         '<strong>Henüz tarama yok</strong>' +
-        '<span>Vizöre dönüp ilk sayfanızı çekin. Taranan kitaplar ve belgeler yalnızca bu cihazda saklanır.</span>' +
+        '<span>Vizöre dönüp ilk sayfanızı çekin. Galerideki JPG/PNG görselleri PDF yapmak için sağ üstteki PDF düğmesini, yedekten geri yüklemek için Yedek düğmesini kullanın.</span>' +
         '</div>';
       return;
     }
@@ -553,21 +641,139 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
       backLabel: '‹ Vizör',
       title: 'Kütüphane',
       tools:
-        '<button type="button" class="tool-btn" data-action="open-compile" title="Sayfaları seçip yeni bir kitapta derle" aria-label="Sayfaları kitaba derle">Derle</button>',
+        LIBRARY_PDF_BUTTON +
+        '<button type="button" class="tool-btn" data-action="open-compile" title="Sayfaları seçip yeni bir kitapta derle" aria-label="Sayfaları kitaba derle">Derle</button>' +
+        LIBRARY_BACKUP_BUTTON,
     });
-    els.body.innerHTML = `<div class="book-list">${books.map((book) => {
-      const title = escapeHtml(book.title || 'Kitap');
-      const cover = book.cover
-        ? `<img class="book-cover" src="${registerUrl(book.cover)}" alt="" loading="lazy">`
-        : '<span class="book-cover book-cover--empty" aria-hidden="true">tFlat</span>';
-      return (
-        `<button type="button" class="book-card" data-action="open-book" data-id="${escapeHtml(book.id)}">` +
-        cover +
-        `<span class="book-meta"><strong>${title}</strong>` +
-        `<span>${book.pageCount || 0} sayfa · ${escapeHtml(formatDate(book.updatedAt))}</span></span>` +
-        '</button>'
-      );
-    }).join('')}</div>`;
+    els.searchWrap.hidden = state.bulkMode;
+    if (state.bulkMode) {
+      state.bulkIds = books.map((book) => book.id);
+      state.bulkTotal = books.length;
+      const selectedCount = state.selectedBooks.size;
+      const toolbar =
+        '<div class="library-bar">' +
+        '<span class="library-count-label">Toplu düzenleme · ' +
+        (selectedCount ? `${selectedCount} seçili` : 'kitap seçin') +
+        '</span>' +
+        '<button type="button" class="mini-btn" data-action="bulk-exit">Bitti</button>' +
+        '</div>' +
+        '<div class="bulk-toolbar" role="toolbar" aria-label="Toplu düzenleme araçları">' +
+        `<button type="button" class="mini-btn" data-action="bulk-toggle-all">${selectedCount > 0 && selectedCount === books.length ? 'Seçimi kaldır' : 'Tümünü seç'}</button>` +
+        '<button type="button" class="mini-btn" data-action="bulk-mode" data-mode="book" disabled>Kitap yap</button>' +
+        '<button type="button" class="mini-btn" data-action="bulk-mode" data-mode="document" disabled>Belge yap</button>' +
+        '<button type="button" class="mini-btn danger" data-action="bulk-delete" disabled>Sil (0)</button>' +
+        '</div>';
+      const cards = books
+        .map((book) => {
+          const title = escapeHtml(book.title || 'Kitap');
+          const cover = book.cover
+            ? `<img class="book-cover" src="${registerUrl(book.cover)}" alt="" loading="lazy">`
+            : '<span class="book-cover book-cover--empty" aria-hidden="true">tFlat</span>';
+          const selected = state.selectedBooks.has(book.id);
+          const modeLabel = book.mode === 'book' ? 'Kitap' : 'Belge';
+          return (
+            `<button type="button" class="book-card selectable${selected ? ' selected' : ''}" data-action="toggle-book" data-id="${escapeHtml(book.id)}" aria-pressed="${selected}" aria-label="${title} seç">` +
+            cover +
+            `<span class="book-meta"><strong>${title}</strong>` +
+            `<span>${modeLabel} · ${book.pageCount || 0} sayfa · ${escapeHtml(formatDate(book.updatedAt))}</span></span>` +
+            '<span class="book-check" aria-hidden="true">✓</span>' +
+            '</button>'
+          );
+        })
+        .join('');
+      els.body.innerHTML = toolbar + `<div class="book-list">${cards}</div>`;
+      updateBulkToolbar();
+      return;
+    }
+    els.body.innerHTML =
+      '<div class="library-bar">' +
+      `<span class="library-count-label">${books.length} kitap</span>` +
+      '<button type="button" class="mini-btn" data-action="bulk-enter" title="Birden çok kitabı seç ve düzenle">Seç</button>' +
+      '</div>' +
+      `<div class="book-list">${books
+        .map((book) => {
+          const title = escapeHtml(book.title || 'Kitap');
+          const cover = book.cover
+            ? `<img class="book-cover" src="${registerUrl(book.cover)}" alt="" loading="lazy">`
+            : '<span class="book-cover book-cover--empty" aria-hidden="true">tFlat</span>';
+          return (
+            `<button type="button" class="book-card" data-action="open-book" data-id="${escapeHtml(book.id)}">` +
+            cover +
+            `<span class="book-meta"><strong>${title}</strong>` +
+            `<span>${book.pageCount || 0} sayfa · ${escapeHtml(formatDate(book.updatedAt))}</span></span>` +
+            '</button>'
+          );
+        })
+        .join('')}</div>`;
+  }
+
+  function enterBulkMode() {
+    state.bulkMode = true;
+    state.selectedBooks = new Set();
+    state.query = '';
+    els.search.value = '';
+    renderLibrary();
+  }
+
+  function toggleBookSelection(target) {
+    const id = target.dataset.id;
+    if (!id) return;
+    if (state.selectedBooks.has(id)) state.selectedBooks.delete(id);
+    else state.selectedBooks.add(id);
+    const selected = state.selectedBooks.has(id);
+    target.classList.toggle('selected', selected);
+    target.setAttribute('aria-pressed', String(selected));
+    updateBulkToolbar();
+  }
+
+  function toggleAllBooks() {
+    if (state.selectedBooks.size > 0 && state.selectedBooks.size === state.bulkTotal) {
+      state.selectedBooks = new Set();
+    } else {
+      state.selectedBooks = new Set(state.bulkIds);
+    }
+    renderLibrary();
+  }
+
+  async function deleteSelectedBooks() {
+    if (state.busy) return;
+    const ids = [...state.selectedBooks];
+    if (!ids.length) return;
+    if (!window.confirm(`Seçilen ${ids.length} kitap ve tüm sayfaları silinsin mi? Bu işlem geri alınamaz.`)) return;
+    state.busy = true;
+    try {
+      for (const id of ids) await vault.deleteBook(id);
+      state.selectedBooks = new Set();
+      if (onLibraryChanged) onLibraryChanged();
+      toast(`${ids.length} kitap silindi`);
+      await renderLibrary();
+    } catch (error) {
+      console.warn('Toplu silme hatası', error);
+      toast('Kitaplar silinemedi');
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  async function changeSelectedBooksMode(mode) {
+    if (state.busy) return;
+    const ids = [...state.selectedBooks];
+    if (!ids.length) return;
+    const nextMode = mode === 'book' ? 'book' : 'document';
+    state.busy = true;
+    try {
+      for (const id of ids) await vault.updateBook(id, { mode: nextMode });
+      state.selectedBooks = new Set();
+      state.bulkMode = false;
+      if (onLibraryChanged) onLibraryChanged();
+      toast(`${ids.length} kitap ${nextMode === 'book' ? 'Kitap' : 'Belge'} moduna alındı`);
+      await renderLibrary();
+    } catch (error) {
+      console.warn('Toplu düzenleme hatası', error);
+      toast('Kitaplar güncellenemedi');
+    } finally {
+      state.busy = false;
+    }
   }
 
   function hitHtml(hit) {
@@ -732,6 +938,8 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
 
   async function openCompile() {
     stopSpeech();
+    stopAnnotating();
+    state.annotating = false;
     await flushText();
     revokeUrls();
     const token = ++state.renderToken;
@@ -794,11 +1002,440 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
   }
 
   // -------------------------------------------------------------------------
-  // Görünüm: Okuyucu
+  // Görünüm: Yedekleme (ZIP dışa / içe aktarma)
+  // -------------------------------------------------------------------------
+
+  async function openBackup() {
+    stopSpeech();
+    stopAnnotating();
+    state.annotating = false;
+    await flushText();
+    revokeUrls();
+    state.level = 'backup';
+    state.bookId = null;
+    state.pageId = null;
+    state.book = null;
+    state.pages = [];
+    state.pageOcr = null;
+    state.query = '';
+    els.search.value = '';
+    await renderBackupView();
+  }
+
+  async function renderBackupView() {
+    setHeader({ backLabel: '‹ Kütüphane', title: 'Yedekleme', tools: '' });
+    els.searchWrap.hidden = true;
+    const token = ++state.renderToken;
+    let stats = { books: 0, pages: 0 };
+    try {
+      stats = await vault.getStats();
+    } catch (error) {
+      console.warn(error);
+    }
+    if (token !== state.renderToken || state.level !== 'backup') return;
+    els.body.innerHTML =
+      '<section class="backup-view">' +
+      '<div class="backup-card">' +
+      '<strong>Yedeği indir</strong>' +
+      '<p>Tüm kitaplar, sayfalar ve metin katmanı tek ZIP dosyasında saklanır. Dosya cihazından ayrılmaz.</p>' +
+      `<p class="pdf-count">${stats.books} kitap · ${stats.pages} sayfa</p>` +
+      `<button type="button" class="action-btn backup-export" data-action="backup-export" ${stats.books ? '' : 'disabled'}>Yedeği İndir (ZIP)</button>` +
+      '</div>' +
+      '<div class="backup-card">' +
+      '<strong>Yedekten geri yükle</strong>' +
+      '<p>Daha önce indirdiğin tFlat ZIP yedeğini seç. Kütüphanede aynı kitap zaten varsa atlanır; yeni kitaplar sayfalarıyla eklenir.</p>' +
+      '<button type="button" class="action-btn" data-action="backup-import">Yedek Dosyası Seç</button>' +
+      '</div>' +
+      '</section>';
+  }
+
+  async function exportBackupAction(button) {
+    if (state.busy) return;
+    state.busy = true;
+    const original = button ? button.textContent : '';
+    if (button) {
+      button.disabled = true;
+      button.textContent = 'Hazırlanıyor…';
+    }
+    try {
+      const blob = await vault.exportBackup();
+      const stamp = new Date().toISOString().slice(0, 10);
+      downloadBlob(blob, `tflat-yedek-${stamp}.zip`);
+      toast(`Yedek indirildi ✓ ${formatFileSize(blob.size)}`);
+    } catch (error) {
+      console.warn('Yedekleme hatası', error);
+      toast(`Yedek indirilemedi: ${error && error.message ? error.message : 'bilinmeyen hata'}`);
+    } finally {
+      state.busy = false;
+      if (button && button.isConnected) {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    }
+  }
+
+  function pickBackupFile() {
+    if (state.busy) return;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.zip,application/zip,application/x-zip-compressed';
+    input.style.display = 'none';
+    document.body.appendChild(input);
+    input.addEventListener('change', async () => {
+      const file = (input.files && input.files[0]) || null;
+      input.remove();
+      if (file) await importBackupFile(file);
+    });
+    input.addEventListener('cancel', () => input.remove());
+    input.click();
+  }
+
+  async function importBackupFile(file) {
+    if (state.busy) return;
+    state.busy = true;
+    try {
+      const result = await vault.importBackup(file);
+      if (onLibraryChanged) onLibraryChanged();
+      if (!result.books) {
+        if (result.skippedBooks) toast(`Yeni kitap yok · ${result.skippedBooks} kitap zaten kütüphanede`);
+        else toast('Yedekte içe aktarılacak kitap yok');
+      } else {
+        const skipped = result.skippedBooks ? ` · ${result.skippedBooks} kitap atlandı` : '';
+        toast(`${result.books} kitap, ${result.pages} sayfa geri yüklendi ✓${skipped}`);
+      }
+      state.bulkMode = false;
+      state.selectedBooks = new Set();
+      await renderLibrary();
+    } catch (error) {
+      console.warn('Geri yükleme hatası', error);
+      toast(`Geri yükleme başarısız: ${error && error.message ? error.message : 'bilinmeyen hata'}`);
+    } finally {
+      state.busy = false;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Görünüm: Görsellerden PDF (taranan sayfalar + galeri JPG/PNG)
+  // -------------------------------------------------------------------------
+
+  function pdfThumbUrl(item) {
+    return registerUrl(item.thumb || item.blob);
+  }
+
+  async function openPdf() {
+    stopSpeech();
+    stopAnnotating();
+    state.annotating = false;
+    await flushText();
+    revokeUrls();
+    const token = ++state.renderToken;
+    let pages = [];
+    try {
+      pages = await vault.listAllPages();
+    } catch (error) {
+      console.warn('Sayfalar okunamadı', error);
+    }
+    if (token !== state.renderToken) return;
+    state.level = 'pdf';
+    state.bookId = null;
+    state.pageId = null;
+    state.book = null;
+    state.pages = [];
+    state.pageOcr = null;
+    state.query = '';
+    els.search.value = '';
+    state.pdfItems = [];
+    if (!COMPRESSION_LEVELS[state.pdfCompression]) state.pdfCompression = 'balanced';
+    state.pdfScannedCount = pages.length;
+    renderPdfView();
+  }
+
+  function renderPdfView() {
+    stopSpeech();
+    revokeUrls();
+    const items = state.pdfItems;
+    setHeader({
+      backLabel: '‹ Kütüphane',
+      title: 'PDF Oluştur',
+      tools:
+        `<button type="button" class="tool-btn" data-action="pdf-build" ${items.length && !state.busy ? '' : 'disabled'} title="Görselleri tek PDF yap" aria-label="PDF oluştur">PDF</button>`,
+    });
+    els.searchWrap.hidden = true;
+    const activePreset = COMPRESSION_LEVELS[state.pdfCompression] || COMPRESSION_LEVELS.balanced;
+    const compressionButtons = Object.values(COMPRESSION_LEVELS)
+      .map((preset) => {
+        const active = activePreset.id === preset.id;
+        return (
+          `<button type="button" class="seg-btn${active ? ' active' : ''}" data-action="pdf-compression" data-level="${preset.id}" aria-pressed="${active}" title="${escapeHtml(preset.hint)}">${escapeHtml(preset.label)}</button>`
+        );
+      })
+      .join('');
+
+    let html = '<section class="pdf-view">';
+    html +=
+      '<div class="pdf-options">' +
+      `<div class="pdf-options-head"><span class="pdf-label">Sıkıştırma</span><span class="pdf-hint">${escapeHtml(activePreset.hint)}</span></div>` +
+      `<div class="seg" role="group" aria-label="Sıkıştırma seviyesi">${compressionButtons}</div>` +
+      '</div>';
+    html += '<div class="pdf-source-actions">';
+    html += '<button type="button" class="action-btn" data-action="pdf-add-gallery">Galeriden JPG/PNG Seç</button>';
+    html += `<button type="button" class="action-btn" data-action="pdf-add-scanned" ${state.pdfScannedCount ? '' : 'disabled'}>Taranan Sayfaları Ekle</button>`;
+    html += '</div>';
+    if (!items.length) {
+      html +=
+        '<div class="empty"><strong>Henüz görsel yok</strong>' +
+        '<span>Galeriden JPG/PNG seçin veya taranan sayfaları ekleyin. Sonra sağ üstteki PDF düğmesine bir kez dokunun.</span></div>';
+    } else {
+      html += `<p class="pdf-count">${items.length} görsel · sırayla tek PDF sayfası olur</p>`;
+      html += '<div class="pdf-list">';
+      items.forEach((item, index) => {
+        const thumb = pdfThumbUrl(item);
+        const rotation = Number(item.rotation) || 0;
+        const isLast = index === items.length - 1;
+        html +=
+          `<div class="pdf-item" data-id="${escapeHtml(item.id)}">` +
+          `<div class="pdf-thumb"><img src="${thumb}" alt="" class="pdf-thumb-img" style="transform: rotate(${rotation}deg)">` +
+          `<span class="page-badge">${index + 1}</span></div>` +
+          '<div class="pdf-item-tools">' +
+          `<button type="button" class="mini-btn" data-action="pdf-rotate" data-id="${escapeHtml(item.id)}" title="90° döndür" aria-label="${index + 1}. görseli 90° döndür">↻ 90°</button>` +
+          `<button type="button" class="mini-btn" data-action="pdf-split" data-id="${escapeHtml(item.id)}" title="Sayfayı ortadan ikiye böl" aria-label="${index + 1}. görseli ikiye böl">⧉ Böl</button>` +
+          `<button type="button" class="mini-btn" data-action="pdf-merge" data-id="${escapeHtml(item.id)}" ${isLast ? 'disabled' : ''} title="Sonraki görselle tek sayfada birleştir" aria-label="${index + 1}. görseli sonrakiyle birleştir">⇄ Birleştir</button>` +
+          `<button type="button" class="mini-btn danger" data-action="pdf-remove" data-id="${escapeHtml(item.id)}" title="Listeden kaldır" aria-label="${index + 1}. görseli kaldır">✕</button>` +
+          '</div></div>';
+      });
+      html += '</div>';
+    }
+    html += '</section>';
+    els.body.innerHTML = html;
+  }
+
+  function openGalleryPicker() {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/jpeg,image/png';
+    input.multiple = true;
+    input.style.display = 'none';
+    document.body.appendChild(input);
+    input.addEventListener('change', async () => {
+      const files = Array.from(input.files || []);
+      input.remove();
+      if (files.length) await addGalleryImages(files);
+    });
+    input.addEventListener('cancel', () => input.remove());
+    input.click();
+  }
+
+  async function addGalleryImages(files) {
+    if (state.busy) return;
+    const accepted = files.filter((file) => isSupportedImage(file));
+    if (!accepted.length) {
+      toast('Yalnızca JPG ve PNG görseller desteklenir');
+      return;
+    }
+    state.busy = true;
+    let added = 0;
+    try {
+      for (const file of accepted) {
+        try {
+          const prepared = await createThumbnail(file, { maxEdge: 320, quality: 0.8 });
+          state.pdfItems.push({
+            id: `galeri-${Date.now().toString(36)}-${++state.pdfSeq}`,
+            name: file.name || 'Görsel',
+            blob: file,
+            thumb: prepared.thumb,
+            width: prepared.width,
+            height: prepared.height,
+            rotation: 0,
+            source: 'gallery',
+          });
+          added++;
+        } catch (error) {
+          console.warn('Görsel eklenemedi', error);
+        }
+      }
+    } finally {
+      state.busy = false;
+    }
+    if (state.level !== 'pdf') return;
+    if (added < accepted.length) toast(`${added} görsel eklendi, ${accepted.length - added} görsel açılamadı`);
+    else toast(`${added} görsel eklendi`);
+    renderPdfView();
+  }
+
+  async function addScannedToPdf() {
+    if (state.busy) return;
+    state.busy = true;
+    let added = 0;
+    try {
+      const [books, pages] = await Promise.all([vault.listBooks(), vault.listAllPages()]);
+      if (state.level !== 'pdf') return;
+      state.pdfScannedCount = pages.length;
+      const bookMap = new Map(books.map((book) => [book.id, book]));
+      const existing = new Set(
+        state.pdfItems.filter((item) => item.sourcePageId).map((item) => item.sourcePageId),
+      );
+      for (const page of pages) {
+        if (!page.image || existing.has(page.id)) continue;
+        const book = bookMap.get(page.bookId);
+        const bookTitle = book && book.title ? book.title : 'Kitap';
+        const label = page.pageNumber != null ? page.pageNumber : page.order + 1;
+        state.pdfItems.push({
+          id: `sayfa-${page.id}`,
+          name: `${bookTitle} · Sayfa ${label}`,
+          blob: page.image,
+          thumb: page.thumb || null,
+          width: page.width,
+          height: page.height,
+          rotation: 0,
+          source: 'scan',
+          sourcePageId: page.id,
+        });
+        added++;
+      }
+    } catch (error) {
+      console.warn('Taranan sayfalar eklenemedi', error);
+      toast('Taranan sayfalar eklenemedi');
+      return;
+    } finally {
+      state.busy = false;
+    }
+    if (state.level !== 'pdf') return;
+    toast(added ? `${added} taranan sayfa eklendi` : 'Taranan sayfalar zaten ekli');
+    renderPdfView();
+  }
+
+  function setPdfCompression(level) {
+    if (!COMPRESSION_LEVELS[level]) return;
+    state.pdfCompression = level;
+    renderPdfView();
+  }
+
+  function rotatePdfItem(id) {
+    const item = state.pdfItems.find((entry) => entry.id === id);
+    if (!item) return;
+    item.rotation = ((Number(item.rotation) || 0) + 90) % 360;
+    renderPdfView();
+  }
+
+  function removePdfItem(id) {
+    state.pdfItems = state.pdfItems.filter((item) => item.id !== id);
+    renderPdfView();
+  }
+
+  async function splitPdfItem(id) {
+    if (state.busy) return;
+    const index = state.pdfItems.findIndex((entry) => entry.id === id);
+    if (index < 0) return;
+    const item = state.pdfItems[index];
+    state.busy = true;
+    try {
+      const parts = await splitImageBlob(item.blob, { axis: 'vertical', rotation: item.rotation || 0 });
+      const replacements = [];
+      for (let partIndex = 0; partIndex < parts.length; partIndex++) {
+        const part = parts[partIndex];
+        let thumb = part.blob;
+        try {
+          thumb = (await createThumbnail(part.blob, { maxEdge: 320, quality: 0.8 })).thumb;
+        } catch {
+          // küçük resim üretilemezse ham görsel kullanılır
+        }
+        replacements.push({
+          id: `${item.id}-b${++state.pdfSeq}`,
+          name: `${item.name} (${partIndex + 1})`,
+          blob: part.blob,
+          thumb,
+          width: part.width,
+          height: part.height,
+          rotation: 0,
+          source: item.source,
+        });
+      }
+      const currentIndex = state.pdfItems.findIndex((entry) => entry.id === id);
+      if (currentIndex >= 0) state.pdfItems.splice(currentIndex, 1, ...replacements);
+      toast('Görsel ortadan ikiye bölündü');
+    } catch (error) {
+      console.warn('Bölme hatası', error);
+      toast('Görsel bölünemedi');
+    } finally {
+      state.busy = false;
+    }
+    if (state.level === 'pdf') renderPdfView();
+  }
+
+  async function mergePdfItem(id) {
+    if (state.busy) return;
+    const index = state.pdfItems.findIndex((entry) => entry.id === id);
+    if (index < 0 || index >= state.pdfItems.length - 1) return;
+    const first = state.pdfItems[index];
+    const second = state.pdfItems[index + 1];
+    state.busy = true;
+    try {
+      const merged = await mergeImages(first, second, { direction: 'horizontal' });
+      let thumb = merged.blob;
+      try {
+        thumb = (await createThumbnail(merged.blob, { maxEdge: 320, quality: 0.8 })).thumb;
+      } catch {
+        // küçük resim üretilemezse ham görsel kullanılır
+      }
+      const currentIndex = state.pdfItems.findIndex((entry) => entry.id === id);
+      if (currentIndex >= 0 && currentIndex < state.pdfItems.length - 1) {
+        state.pdfItems.splice(currentIndex, 2, {
+          id: `${first.id}-m${++state.pdfSeq}`,
+          name: `${first.name} + ${second.name}`,
+          blob: merged.blob,
+          thumb,
+          width: merged.width,
+          height: merged.height,
+          rotation: 0,
+          source: first.source,
+        });
+      }
+      toast('İki görsel tek sayfada birleştirildi');
+    } catch (error) {
+      console.warn('Birleştirme hatası', error);
+      toast('Görseller birleştirilemedi');
+    } finally {
+      state.busy = false;
+    }
+    if (state.level === 'pdf') renderPdfView();
+  }
+
+  async function buildPdf(button) {
+    if (state.busy) return;
+    if (!state.pdfItems.length) {
+      toast('Önce görsel ekleyin');
+      return;
+    }
+    state.busy = true;
+    const items = state.pdfItems.slice();
+    const original = button ? button.textContent : '';
+    if (button) {
+      button.disabled = true;
+      button.textContent = 'Hazırlanıyor…';
+    }
+    try {
+      const result = await buildPdfFromItems(items, { title: 'tFlat', compression: state.pdfCompression });
+      downloadBlob(result.blob, suggestPdfFilename('tFlat'));
+      toast(`${result.pageCount} sayfalık PDF hazır ✓ ${formatFileSize(result.bytes)}`);
+    } catch (error) {
+      console.warn('PDF oluşturma hatası', error);
+      toast(`PDF oluşturulamadı: ${error && error.message ? error.message : 'bilinmeyen hata'}`);
+    } finally {
+      state.busy = false;
+      if (button && button.isConnected) {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Görünüm: Okuyucu (metin + isteğe bağlı işaretleme)
   // -------------------------------------------------------------------------
 
   function renderReader() {
     stopSpeech();
+    stopAnnotating();
     revokeUrls();
     const pages = state.pages;
     const index = pages.findIndex((page) => page.id === state.pageId);
@@ -810,6 +1447,7 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
     const label = page.pageNumber != null ? page.pageNumber : index + 1;
     const ocr = state.pageOcr || { text: '', words: [], status: 'unavailable', engine: 'none' };
     const imageUrl = page.image ? registerUrl(page.image) : '';
+    const annotating = state.annotating && Boolean(imageUrl);
     setHeader({
       backLabel: '‹ Kitap',
       title: `Sayfa ${label}`,
@@ -819,22 +1457,60 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
         `<button type="button" class="tool-btn danger" data-action="delete-page" title="Sayfayı sil" aria-label="Sayfayı sil">${TRASH_ICON}</button>`,
     });
     els.searchWrap.hidden = true;
-    els.body.innerHTML =
-      '<article class="reader">' +
-      (imageUrl ? `<div class="reader-imagewrap"><img class="reader-image" src="${imageUrl}" alt="Sayfa ${escapeHtml(label)}"></div>` : '') +
-      '<div class="reader-actions" role="group" aria-label="Metin eylemleri">' +
-      '<button type="button" class="action-btn" data-action="copy">Kopyala</button>' +
-      '<button type="button" class="action-btn" data-action="translate">Çeviri</button>' +
-      `<button type="button" class="action-btn" data-action="tts" aria-pressed="false">${state.speaking ? 'Durdur' : 'TTS'}</button>` +
-      '<button type="button" class="action-btn" data-action="export-pdf" title="Aranabilir PDF dışa aktar">Aranabilir PDF</button>' +
-      '</div>' +
-      '<label class="reader-textlabel" for="reader-text">Metin katmanı</label>' +
-      '<textarea id="reader-text" class="reader-text" rows="7" spellcheck="false" autocapitalize="sentences" ' +
-      'placeholder="Bu sayfada henüz metin katmanı yok. Sayfanın metnini buraya yazabilir veya yapıştırabilirsiniz.">' +
-      escapeHtml(ocr.text || '') +
-      '</textarea>' +
-      `<p class="reader-note" id="reader-status">${escapeHtml(ocrNote(page, ocr))}</p>` +
-      '</article>';
+
+    const filter = READER_FILTERS[state.readerFilter] || READER_FILTERS.original;
+    const filterStyle = filter.css === 'none' ? '' : ` style="filter:${filter.css}"`;
+    const imageBlock = imageUrl
+      ? annotating
+        ? '<div class="reader-imagewrap annotating"><canvas id="annotate-canvas" class="annotate-canvas" aria-label="Sayfayı işaretleme alanı"></canvas></div>'
+        : `<div class="reader-imagewrap"><img class="reader-image"${filterStyle} src="${imageUrl}" alt="Sayfa ${escapeHtml(label)}"></div>`
+      : '';
+
+    const filterBlock = imageUrl && !annotating
+      ? '<div class="reader-filters" role="group" aria-label="Görüntü filtresi">' +
+        Object.entries(READER_FILTERS)
+          .map(([id, item]) => {
+            const active = state.readerFilter === id;
+            return `<button type="button" class="action-btn reader-filter" data-action="reader-filter" data-filter="${id}" aria-pressed="${active}">${escapeHtml(item.label)}</button>`;
+          })
+          .join('') +
+        '</div>'
+      : '';
+
+    const annotateBlock = annotating
+      ? '<div class="annotate-bar" role="toolbar" aria-label="İşaretleme araçları">' +
+        Object.values(ANNOTATION_TOOLS)
+          .map((tool) => {
+            const active = state.annotateTool === tool.id;
+            return `<button type="button" class="action-btn annotate-tool" data-action="annotate-tool" data-tool="${tool.id}" aria-pressed="${active}">${escapeHtml(tool.label)}</button>`;
+          })
+          .join('') +
+        '<button type="button" class="action-btn" data-action="annotate-undo" disabled>Geri</button>' +
+        '</div>' +
+        '<div class="annotate-actions">' +
+        '<button type="button" class="action-btn" data-action="annotate-cancel">Vazgeç</button>' +
+        '<button type="button" class="action-btn annotate-save" data-action="annotate-save">Kaydet</button>' +
+        '</div>' +
+        '<p class="reader-note" id="annotate-hint">Parmağınla sayfanın üzerine çiz. Vurgula: sarı fosforlu; Karart: kalıcı siyah bant; Çiz / İmza: serbest çizim. Kaydetmeden önce Geri ile son çizgiyi silebilirsin.</p>'
+      : '';
+
+    const textBlock = annotating
+      ? ''
+      : '<div class="reader-actions" role="group" aria-label="Metin eylemleri">' +
+        '<button type="button" class="action-btn" data-action="copy">Kopyala</button>' +
+        '<button type="button" class="action-btn" data-action="translate">Çeviri</button>' +
+        `<button type="button" class="action-btn" data-action="tts" aria-pressed="false">${state.speaking ? 'Durdur' : 'TTS'}</button>` +
+        '<button type="button" class="action-btn" data-action="export-pdf" title="Aranabilir PDF dışa aktar">Aranabilir PDF</button>' +
+        '<button type="button" class="action-btn" data-action="annotate" title="Vurgula, karart veya imza ekle">İşaretle</button>' +
+        '</div>' +
+        '<label class="reader-textlabel" for="reader-text">Metin katmanı</label>' +
+        '<textarea id="reader-text" class="reader-text" rows="7" spellcheck="false" autocapitalize="sentences" ' +
+        'placeholder="Bu sayfada henüz metin katmanı yok. Sayfanın metnini buraya yazabilir veya yapıştırabilirsiniz.">' +
+        escapeHtml(ocr.text || '') +
+        '</textarea>' +
+        `<p class="reader-note" id="reader-status">${escapeHtml(ocrNote(page, ocr))}</p>`;
+
+    els.body.innerHTML = `<article class="reader">${filterBlock}${imageBlock}${annotateBlock}${textBlock}</article>`;
 
     const textarea = els.body.querySelector('#reader-text');
     if (textarea) {
@@ -842,6 +1518,73 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
       textarea.addEventListener('blur', () => {
         queueSaveText();
       });
+    }
+    if (annotating) {
+      startAnnotation(page).catch((error) => {
+        console.warn('İşaretleme açılamadı', error);
+        toast('İşaretleme açılamadı');
+        state.annotating = false;
+        if (state.level === 'page' && state.pageId === page.id) renderReader();
+      });
+    }
+  }
+
+  async function startAnnotation(page) {
+    const canvas = els.body.querySelector('#annotate-canvas');
+    if (!canvas || !page || !page.image) return;
+    const pageId = page.id;
+    const annotator = await createAnnotator({
+      canvas,
+      blob: page.image,
+      tool: state.annotateTool,
+      onChange: (count) => {
+        const undo = els.body.querySelector('[data-action="annotate-undo"]');
+        if (undo) undo.disabled = count === 0;
+      },
+    });
+    if (state.annotating && state.level === 'page' && state.pageId === pageId) {
+      state.annotator = annotator;
+    } else {
+      annotator.destroy();
+    }
+  }
+
+  async function saveAnnotation(button) {
+    if (state.busy) return;
+    if (!state.annotator) {
+      toast('İşaretleme alanı hazır değil');
+      return;
+    }
+    if (!state.annotator.hasStrokes()) {
+      toast('Önce sayfayı işaretleyin');
+      return;
+    }
+    const pageId = state.pageId;
+    state.busy = true;
+    const original = button ? button.textContent : '';
+    if (button) {
+      button.disabled = true;
+      button.textContent = 'Kaydediliyor…';
+    }
+    try {
+      const result = await state.annotator.render();
+      await vault.updatePageImage(pageId, result);
+      if (state.bookId) state.pages = await vault.listPages(state.bookId);
+      if (onLibraryChanged) onLibraryChanged();
+      state.annotating = false;
+      stopAnnotating();
+      toast('İşaretleme sayfaya kalıcı olarak kaydedildi ✓');
+      if (state.level === 'page' && state.pageId === pageId) renderReader();
+      else if (state.level === 'book') refreshBookView();
+    } catch (error) {
+      console.warn('İşaretleme kaydedilemedi', error);
+      toast(`İşaretleme kaydedilemedi: ${error && error.message ? error.message : 'bilinmeyen hata'}`);
+      if (button && button.isConnected) {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    } finally {
+      state.busy = false;
     }
   }
 
@@ -908,6 +1651,107 @@ export function createStudio({ root, vault, indexer, onClose, onBookActivated, o
         break;
       case 'compile-selected':
         compileSelected();
+        break;
+      case 'bulk-enter':
+        enterBulkMode();
+        break;
+      case 'bulk-exit':
+        state.bulkMode = false;
+        state.selectedBooks = new Set();
+        renderLibrary();
+        break;
+      case 'toggle-book':
+        toggleBookSelection(target);
+        break;
+      case 'bulk-toggle-all':
+        toggleAllBooks();
+        break;
+      case 'bulk-mode':
+        changeSelectedBooksMode(target.dataset.mode);
+        break;
+      case 'bulk-delete':
+        deleteSelectedBooks();
+        break;
+      case 'open-backup':
+        openBackup();
+        break;
+      case 'backup-export':
+        exportBackupAction(target);
+        break;
+      case 'backup-import':
+        pickBackupFile();
+        break;
+      case 'reader-filter': {
+        const id = target.dataset.filter;
+        if (!READER_FILTERS[id]) break;
+        state.readerFilter = id;
+        const image = els.body.querySelector('.reader-image');
+        if (image) image.style.filter = READER_FILTERS[id].css === 'none' ? '' : READER_FILTERS[id].css;
+        els.body.querySelectorAll('.reader-filter').forEach((button) => {
+          button.setAttribute('aria-pressed', String(button.dataset.filter === id));
+        });
+        break;
+      }
+      case 'open-pdf':
+        openPdf();
+        break;
+      case 'pdf-compression':
+        setPdfCompression(target.dataset.level);
+        break;
+      case 'pdf-add-gallery':
+        openGalleryPicker();
+        break;
+      case 'pdf-add-scanned':
+        addScannedToPdf();
+        break;
+      case 'pdf-rotate':
+        rotatePdfItem(target.dataset.id);
+        break;
+      case 'pdf-split':
+        splitPdfItem(target.dataset.id);
+        break;
+      case 'pdf-merge':
+        mergePdfItem(target.dataset.id);
+        break;
+      case 'pdf-remove':
+        removePdfItem(target.dataset.id);
+        break;
+      case 'pdf-build':
+        buildPdf(target);
+        break;
+      case 'annotate': {
+        if (!state.pageId) break;
+        const index = state.pages.findIndex((page) => page.id === state.pageId);
+        const page = state.pages[index];
+        if (!page || !page.image) {
+          toast('Bu sayfada görüntü yok');
+          break;
+        }
+        state.annotating = true;
+        renderReader();
+        break;
+      }
+      case 'annotate-tool': {
+        const nextTool = target.dataset.tool;
+        if (!ANNOTATION_TOOLS[nextTool]) break;
+        state.annotateTool = nextTool;
+        if (state.annotator) state.annotator.setTool(nextTool);
+        els.body.querySelectorAll('.annotate-tool').forEach((button) => {
+          button.setAttribute('aria-pressed', String(button.dataset.tool === nextTool));
+        });
+        break;
+      }
+      case 'annotate-undo': {
+        if (state.annotator) state.annotator.undo();
+        break;
+      }
+      case 'annotate-cancel':
+        state.annotating = false;
+        stopAnnotating();
+        renderReader();
+        break;
+      case 'annotate-save':
+        saveAnnotation(target);
         break;
       case 'prev-page':
       case 'next-page': {
